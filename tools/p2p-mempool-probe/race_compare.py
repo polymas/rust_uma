@@ -30,6 +30,9 @@ from compression import zstd
 RPCS = ["https://polygon-bor-rpc.publicnode.com", "https://polygon.drpc.org"]
 TOPIC_PROPOSE = "0x6e51dd00371aabffa82cd401592f76ed51e98a9ea4b58751c70463a2c78b5ca1"
 SEL_PROPOSE, SEL_PROPOSE_FOR, SEL_MULTI = "b8b4f908", "7c82288f", "ac9650d8"
+# Polymarket V3 提案人用的代理合约 0x632da7ec…dd13（与 src/mempool/calldata.rs 同一套格式）：
+# 单个提案、一批提案、外层 bytes[]。
+SEL_PROXY_ONE, SEL_PROXY_BATCH, SEL_PROXY_MULTI = "b762b23c", "d48c1d88", "437b9116"
 E18 = 10**18
 OUTCOME = {E18: 1, 0: 2, E18 // 2: 3}  # 与 wire 的 PriceOutcome 一致：TOKEN0 / TOKEN1 / TIE
 TRUTH_DELAY_S = 90       # 等这么久再查回执（≈60 个块，足够最终确认）
@@ -67,6 +70,58 @@ def dec_propose(args, has_proposer=False):
     return req_key(requester, ident, ts, args[off + 32:off + 32 + n]), price
 
 
+def u256_at(b, o):
+    if o < 0 or o + 32 > len(b):
+        raise ValueError("short calldata")
+    return int.from_bytes(b[o:o + 32], "big")
+
+
+def dec_proxy_request(args, t):
+    """代理合约的请求元组：(预言机, requester, identifier, 时间戳, ancillary 偏移, 报价, …)。"""
+    anc_at = t + u256_at(args, t + 128)
+    n = u256_at(args, anc_at)
+    anc = args[anc_at + 32:anc_at + 32 + n]
+    if len(anc) != n or t + 192 > len(args):
+        raise ValueError("short calldata")
+    return (req_key(args[t + 44:t + 64].hex(), args[t + 64:t + 96].hex(), u256_at(args, t + 96), anc),
+            s256(args[t + 160:t + 192]))
+
+
+def dec_proxy_call(call):
+    """`0xb762b23c`（一个提案）或 `0xd48c1d88`（一批）。别的选择器抛错，整笔交易放弃。"""
+    sel, args = call[:4].hex(), call[4:]
+    head = u256_at(args, 0)
+    if sel == SEL_PROXY_ONE:
+        return [dec_proxy_request(args, head)]
+    if sel != SEL_PROXY_BATCH:
+        raise ValueError("unknown proxy selector")
+    n, base, out = u256_at(args, head), head + 32, []
+    if n > 256:
+        raise ValueError("too many proposals")
+    for i in range(n):
+        item = base + u256_at(args, base + 32 * i)
+        out.append(dec_proxy_request(args, item + u256_at(args, item)))
+    return out
+
+
+def dec_proxy_input(sel, b):
+    if sel != SEL_PROXY_MULTI:
+        return dec_proxy_call(b)
+    args = b[4:]
+    off = u256_at(args, 0)
+    n, base, out = u256_at(args, off), off + 32, []
+    if n > 256:
+        raise ValueError("too many calls")
+    for i in range(n):
+        item = base + u256_at(args, base + 32 * i)
+        ln = u256_at(args, item)
+        call = args[item + 32:item + 32 + ln]
+        if len(call) != ln:
+            raise ValueError("short calldata")
+        out += dec_proxy_call(call)
+    return out
+
+
 def proposals_from_input(inp):
     try:
         b = bytes.fromhex(inp[2:] if inp.startswith("0x") else inp)
@@ -78,6 +133,8 @@ def proposals_from_input(inp):
             return [dec_propose(args)]
         if sel == SEL_PROPOSE_FOR:
             return [dec_propose(args, True)]
+        if sel in (SEL_PROXY_ONE, SEL_PROXY_BATCH, SEL_PROXY_MULTI):
+            return dec_proxy_input(sel, b) or None
         if sel == SEL_MULTI:
             w = words(args)
             off = int.from_bytes(w[0], "big")
