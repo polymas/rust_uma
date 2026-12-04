@@ -17,6 +17,25 @@
 
 <!-- 新条目加在这行下面 -->
 
+## v0.16.0（2026-12-04，TBD）
+- **支持 V3 原子 NegRisk 提案，一条事件带全部子市场**（协议 `polyuma/wire/v1.2.0`）。这类请求
+  （identifier `NUMERICAL`，一个请求决定同一 Gamma event 的全部子市场）以前一律不推。现在由新开关
+  `V3_ATOMIC` 控制，**默认 `false`，行为和以前一样**；打开后按 `V3_MODE` 处理。
+  - wire：`UmaEvent` 新增 `related_markets`（字段 17）和 `winner_index`（字段 18）。顶层是胜出的
+    子市场（propose 恒为 `TOKEN0`），列表是其余全部子市场，每项有自己的 `market_id`、
+    `condition_id`、`token_ids`，propose 恒为 `TOKEN1`。下游按每项自己的 `condition_id` 查 OI。
+    帧头 schema version 不变；不认识新字段的旧客户端读到的是一条正确的单市场事件，只是看不到
+    其余子市场。普通事件的字节不变。下游说明见 `internal/api/llms.txt`。
+  - 全有或全无：子市场个数取自 condition id 的 arity 字节；目录缺任何一个子市场、子市场超过
+    100 个、价格不是合法下标（`下标 × 1e18`）、任何一个子市场在弃权名单里，整条不推。
+  - 目录新增 event 关联（Gamma 行的 `events[0].id` → V3 NegRisk 的 base condition id），存在
+    `event_links.json`。`catalog.bin` 格式没有变。升级后要等一轮全量对账才有关联。
+  - `/healthz` 新增 `v3_atomic`。两个面板的事件表在 market_id 后显示 `+N`（其余子市场个数）。
+  - 依据：两条真实原子提案日志（event 1496120 价格 1e18、event 1490777 价格 5e18）加这两个
+    event 在 Gamma 的 13 个真实子市场（`src/testdata/gamma_v3_atomic_events.json`），解析出的
+    胜出子市场 7538187 / 7510976 与 Gamma 最终结算一致。
+  - 未覆盖：链上还没有原子 NegRisk 的挑战样本，dispute 路径只有单元测试。
+
 ## v0.15.2（2026-12-04，b3fc16f）
 - **uma-console 增加三条 V3 告警**（`src/console/alerts.rs`）：V3 已经在广播，以前没有任何告警覆盖。
   数据来自主服务的 `route_stats.v3.total`，都按近 1 小时的增量算：

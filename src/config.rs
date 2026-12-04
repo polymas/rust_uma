@@ -16,6 +16,10 @@ pub const KNOWN_UMA_ORACLE_ADDRESSES: &str =
 /// UMA's `PolymarketOOReporter` proxy on Polygon: the requester of every
 /// Polymarket V3 (OracleAggregator) market that resolves through UMA.
 /// Default for `V3_REQUESTERS`.
+/// Most sub-markets an atomic Neg Risk event may have and still be
+/// broadcast (`UmaEvent.related_markets` then has one entry fewer).
+pub const V3_ATOMIC_MAX_MARKETS: usize = 100;
+
 pub const KNOWN_V3_REQUESTERS: &str = "0x53703dd6129d723066b6362510e5ae2fecd48218";
 
 /// What to do with requests from `V3_REQUESTERS`.
@@ -114,6 +118,10 @@ pub struct Config {
     pub v3_mode: V3Mode,
     /// `V3_REQUESTERS`. Only consulted when `v3_mode` is not `Off`.
     pub v3_requesters: Vec<[u8; 20]>,
+    /// `V3_ATOMIC`. Whether an atomic Neg Risk request (one request settles
+    /// every sub-market of a Gamma event) is mapped at all. Off: counted as
+    /// an unsupported shape, as before v0.16.0. On: it follows `v3_mode`.
+    pub v3_atomic: bool,
     pub ws_write_timeout: Duration,
     /// Shared-secret query token gating `/dashboard` and `/uma/v1/dashboard-data`.
     /// `None` (unset) leaves those routes closed — the monitoring panel refuses
@@ -174,6 +182,7 @@ pub(crate) fn test_config() -> Config {
         require_market_id: false,
         v3_mode: V3Mode::Off,
         v3_requesters: Vec::new(),
+        v3_atomic: false,
         ws_write_timeout: Duration::from_secs(5),
         dashboard_token: None,
         forfeit_feed_url: None,
@@ -292,6 +301,7 @@ impl Config {
                 .filter(|value| !value.is_empty())
                 .map(|value| parse_fixed_hex::<20>("V3_REQUESTERS", value))
                 .collect::<Result<Vec<_>, _>>()?,
+            v3_atomic: parse_bool("V3_ATOMIC", false)?,
             ws_write_timeout: Duration::from_millis(parse("WS_WRITE_TIMEOUT_MS", "5000")?),
             dashboard_token: nonempty("DASHBOARD_TOKEN"),
             forfeit_feed_url: nonempty("FORFEIT_FEED_URL"),

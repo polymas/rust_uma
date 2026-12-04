@@ -164,8 +164,45 @@ V3 市场的 UMA 请求由 UMA 的 OOReporter（`0x53703dd6129d723066b6362510e5a
 - `on`：和旧市场一样广播。`price_outcome` 语义不变（`1e18` → `token_ids[0]`）。
 
 V3 事件在 wire 上没有单独的标记：看 `condition_id` / `token_ids` 的结构即可区分（V3 的 token id
-是 condition id 把最后 1 字节换成 outcome 下标）。原子 NegRisk（UMA identifier 是 `NUMERICAL`，
-一个请求决定整个事件）不广播。
+是 condition id 把最后 1 字节换成 outcome 下标）。
+
+## 原子 NegRisk：一条事件决定多个子市场（related_markets）
+
+V3 的原子 NegRisk 事件（多选一，例如“视频播放量落在哪个区间”）只有一个 UMA 请求：提案人给出
+胜出子市场的下标，同一个 Gamma event 的全部子市场一起结算。服务端把它作为**一条** `UmaEvent`
+发出（需要服务端 `V3_ATOMIC=true`；否则不广播）：
+
+- 顶层字段（`market_id`、`condition_id`、`token_ids`、`price_outcome`）是**胜出的子市场**。
+  propose 时 `price_outcome` 恒为 `PRICE_OUTCOME_TOKEN0`：买 `token_ids[0]`（Yes）。
+- `related_markets`（字段 17）是同一个 event 的**其余全部**子市场，按子市场下标升序。每项有
+  自己的 `market_id`、`condition_id`、`token_ids`（恰好 2 个）和 `price_outcome`。propose 时
+  每项的 `price_outcome` 恒为 `PRICE_OUTCOME_TOKEN1`：买该项的 `token_ids[1]`（No）。
+- `winner_index`（字段 18）是胜出子市场在整个 event 里的下标（从 0 开始，等于它的
+  `condition_id` 第 29–30 字节）。只在 `related_markets` 非空时有意义。
+- `neg_risk` 恒为 `true`，对列表里每一项同样成立（签单时每一项都按 Neg Risk 处理）。
+  `tag_ids`、`category`、`bet_type` 取自胜出子市场；`expires_at_unix` 对全部子市场相同。
+
+下游的处理规则：
+
+1. `related_markets` 非空就是这类事件。普通事件这个字段为空，处理方式不变。
+2. **每个子市场是独立的 condition**：订单簿、持仓上限、OI 都按**该项自己的** `condition_id`
+   查。不要把顶层 `condition_id` 的 OI 用到列表里的子市场上，各子市场的 OI 可以相差很大。
+3. 下单用该项自己的 `token_ids` 和 `price_outcome`，规则和普通事件完全一样
+   （`TOKEN0` → `token_ids[0]`，`TOKEN1` → `token_ids[1]`）。
+4. `EVENT_TYPE_DISPUTE`：被挑战的是整个请求。顶层和列表里每一项的 `price_outcome` 都是
+   `UNSPECIFIED`，顶层仍是被挑战的那次提案选出的胜出子市场。顶层加列表里的**每一个**
+   `condition_id` 都要按“已被挑战”处理。
+5. 一条链上日志对应一条事件、一个 `sequence`。不要按子市场拆开后再用 `sequence` 去重。
+
+服务端的保证（宁可不发，不发错的）：
+
+- 列表是完整的：子市场个数取自 condition id 本身，目录里缺任何一个子市场，整条不广播
+  （计入 `route_stats.v3` 的 `misses`）。不会收到只有一部分子市场的列表。
+- 子市场超过 100 个、提案价格不是合法下标（合约本身也不接受）时不广播（计入 `unsupported`）。
+- 任何一个子市场在电竞弃权排除名单里，整条不广播。
+
+不认识字段 17 / 18 的旧客户端只会读到顶层：一条正确的“胜出子市场买 Yes”事件，但看不到
+其余子市场（少了买 No 的机会，没有错误信息）。帧头的 schema version 没有变。
 
 ## WebSocket
 
@@ -328,6 +365,7 @@ GET /uma/v1/dashboard-data?token=<DASHBOARD_TOKEN>
 - `decode_errors_total`（日志本身格式错误：hex/ABI/topic/UTF-8 解析失败）
 - `foreign_requests_skipped_total`（格式正常但 ancillary 没有 `market_id` 的请求：其他项目共用同一个 UMA 合约，按设计跳过，不算错误）
 - `v3_mode`（`off` / `shadow` / `on`）
+- `v3_atomic`（是否处理原子 NegRisk 请求；`false` 时这类请求计入 `route_stats.v3` 的 `unsupported`）
 - `route_stats`（按结算路径分开的唯一事件数。`v2` 和 `v3` 各有 `total` 和 `last_24h`，字段：`events`、`proposes`、`disputes`、`broadcast`、`shadowed`、`misses`、`unsupported`、`route_mismatch`、`forfeit_blocked`；后六项之和等于 `events`。`total` 从 `since_unix` 起累计并跨重启保留；`last_24h` 按处理时间滚动）
 - `duplicates_total`
 - `enrichment_hits_total`

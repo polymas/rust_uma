@@ -409,6 +409,41 @@ impl Storage {
         atomic_write(&self.enrichment_stats_path(), &bytes)
     }
 
+    fn event_links_path(&self) -> PathBuf {
+        self.dir.join("event_links.json")
+    }
+
+    /// Gamma event id -> base condition id of its V3 Neg Risk sub-markets
+    /// (`Catalog::link_event`). Kept beside `catalog.bin` instead of inside
+    /// it: a new catalog format would discard the whole catalog on upgrade.
+    /// A missing or damaged file is an empty list — the next Gamma walk
+    /// rebuilds it, and until then an atomic request is a miss.
+    pub fn load_event_links(&self) -> Vec<(u64, [u8; 32])> {
+        let Ok(bytes) = fs::read(self.event_links_path()) else {
+            return Vec::new();
+        };
+        let Ok(rows) = serde_json::from_slice::<Vec<(u64, String)>>(&bytes) else {
+            warn!("event_links.json unreadable; ignoring it");
+            return Vec::new();
+        };
+        rows.into_iter()
+            .filter_map(|(event_id, base)| {
+                let base: [u8; 32] = hex::decode(base).ok()?.try_into().ok()?;
+                Some((event_id, base))
+            })
+            .collect()
+    }
+
+    pub fn save_event_links(&self, links: &[(u64, [u8; 32])]) -> Result<(), StorageError> {
+        let mut rows: Vec<(u64, String)> = links
+            .iter()
+            .map(|(event_id, base)| (*event_id, hex::encode(base)))
+            .collect();
+        rows.sort_unstable();
+        let bytes = serde_json::to_vec(&rows).map_err(|e| StorageError::Io(io::Error::other(e)))?;
+        atomic_write(&self.event_links_path(), &bytes)
+    }
+
     fn route_stats_path(&self) -> PathBuf {
         self.dir.join("route_stats.json")
     }

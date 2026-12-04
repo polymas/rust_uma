@@ -32,7 +32,7 @@ flowchart TD
     subgraph HOT[" 热路径 — 禁止同步网络请求 "]
         direction TB
         DEDUP{"EventHub 去重\n(tx_hash, log_index)"}
-        RESOLVE["查目录（本地内存）\nV2：market_id 优先 → 链上推导兜底\nV3：只按 integration_id"]
+        RESOLVE["查目录（本地内存）\nV2：market_id 优先 → 链上推导兜底\nV3：只按 integration_id\n原子 NegRisk：event → 全部子市场"]
         GATE{"路由闸 + V3_MODE\nV3 请求必须落在 V3 结构化 id\nshadow：只记录不广播"}
         ERING[("EventHub\n事件环")]
         BATCH["run_batcher\n阻塞等第一条 · 非阻塞捎带\n(无定时窗口)"]

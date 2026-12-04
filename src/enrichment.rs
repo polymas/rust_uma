@@ -32,6 +32,41 @@ struct CatalogIndexes {
     /// Highest Gamma market id ever upserted — the stop point for
     /// `sync_newest_markets` (Gamma ids are assigned in creation order).
     max_market_id: u64,
+    /// Gamma event id -> the base condition id (sub-market index zeroed) of
+    /// its V3 Neg Risk conditions. An atomic Neg Risk request only names the
+    /// event, and the sub-markets are then found by index (`atomic_group`).
+    /// `None` marks an event Gamma listed with two different bases: never
+    /// resolved.
+    event_base: HashMap<u64, Option<[u8; 32]>>,
+    /// Set whenever `event_base` changes; cleared by `take_event_links`.
+    event_base_dirty: bool,
+}
+
+/// Result of looking up every sub-market of a Gamma event.
+#[derive(Debug)]
+pub enum AtomicGroup {
+    /// Every sub-market, ordered by index (`[i]` has condition index `i`).
+    Found(Vec<Arc<MarketEnrichment>>),
+    /// The event is not linked, or a sub-market is missing or malformed.
+    Incomplete,
+    /// More sub-markets than the caller's limit.
+    TooLarge,
+}
+
+/// Byte range of the sub-market count in a V3 condition id.
+const V3_ARITY: std::ops::Range<usize> = 17..19;
+/// Byte range of the sub-market index in a V3 condition id.
+const V3_INDEX: std::ops::Range<usize> = 29..31;
+
+/// The base of a V3 Neg Risk condition id (`0x02…`): the id with the
+/// sub-market index zeroed. `None` for any other id.
+fn v3_neg_risk_base(condition_id: &[u8; 32]) -> Option<[u8; 32]> {
+    if condition_id[0] != 2 || !crate::uma::events::is_v3_condition_id(condition_id) {
+        return None;
+    }
+    let mut base = *condition_id;
+    base[V3_INDEX].fill(0);
+    Some(base)
 }
 
 pub struct Catalog {
@@ -127,6 +162,93 @@ impl Catalog {
             .get(&market_id)
             .and_then(|condition_id| indexes.by_condition.get(condition_id))
             .map(|entry| entry.market.clone())
+    }
+
+    /// Records that Gamma lists `condition_id` under event `event_id`. Only a
+    /// V3 Neg Risk condition id is kept; anything else is ignored.
+    pub fn link_event(&self, event_id: u64, condition_id: &[u8; 32]) {
+        let Some(base) = v3_neg_risk_base(condition_id) else {
+            return;
+        };
+        if event_id == 0 {
+            return;
+        }
+        // Read lock first: after the first listing this is a no-op, and the
+        // Gamma walks call it for every market.
+        {
+            let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+            match indexes.event_base.get(&event_id) {
+                Some(Some(known)) if *known == base => return,
+                Some(None) => return,
+                _ => {}
+            }
+        }
+        let mut indexes = self.indexes.write().unwrap_or_else(|e| e.into_inner());
+        let slot = indexes.event_base.entry(event_id).or_insert(Some(base));
+        if *slot != Some(base) {
+            *slot = None;
+        }
+        indexes.event_base_dirty = true;
+    }
+
+    /// Every sub-market of Gamma event `event_id`, or why not. All-or-nothing:
+    /// the count comes from the condition id itself, and each index from 0 to
+    /// count - 1 must be in the catalog as a two-token Neg Risk market.
+    pub fn atomic_group(&self, event_id: u64, max_markets: usize) -> AtomicGroup {
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let Some(Some(base)) = indexes.event_base.get(&event_id) else {
+            return AtomicGroup::Incomplete;
+        };
+        let arity = u16::from_be_bytes([base[V3_ARITY.start], base[V3_ARITY.start + 1]]) as usize;
+        if arity < 2 {
+            return AtomicGroup::Incomplete;
+        }
+        if arity > max_markets {
+            return AtomicGroup::TooLarge;
+        }
+        let mut markets = Vec::with_capacity(arity);
+        for index in 0..arity as u16 {
+            let mut condition_id = *base;
+            condition_id[V3_INDEX].copy_from_slice(&index.to_be_bytes());
+            match indexes.by_condition.get(&condition_id) {
+                Some(entry) if entry.market.neg_risk && entry.market.token_ids.len() == 2 => {
+                    markets.push(entry.market.clone());
+                }
+                _ => return AtomicGroup::Incomplete,
+            }
+        }
+        AtomicGroup::Found(markets)
+    }
+
+    /// Event links to persist, if they changed since the last call. Links
+    /// whose first sub-market has left the catalog are dropped here.
+    pub fn take_event_links(&self) -> Option<Vec<(u64, [u8; 32])>> {
+        let mut indexes = self.indexes.write().unwrap_or_else(|e| e.into_inner());
+        if !std::mem::take(&mut indexes.event_base_dirty) {
+            return None;
+        }
+        let CatalogIndexes {
+            event_base,
+            by_condition,
+            ..
+        } = &mut *indexes;
+        event_base.retain(|_, base| base.is_none_or(|base| by_condition.contains_key(&base)));
+        Some(
+            event_base
+                .iter()
+                .filter_map(|(event_id, base)| Some((*event_id, (*base)?)))
+                .collect(),
+        )
+    }
+
+    /// Loads links saved by a previous run (`Storage::load_event_links`).
+    pub fn restore_event_links(&self, links: Vec<(u64, [u8; 32])>) {
+        let mut indexes = self.indexes.write().unwrap_or_else(|e| e.into_inner());
+        for (event_id, base) in links {
+            if v3_neg_risk_base(&base) == Some(base) {
+                indexes.event_base.entry(event_id).or_insert(Some(base));
+            }
+        }
     }
 
     /// Resolves enrichment for a decoded UMA event, preferring `market_id`.
@@ -548,12 +670,16 @@ async fn persist_catalog(
 ) -> Result<PersistTimings, EnrichmentError> {
     let started = Instant::now();
     let snapshot = catalog.snapshot();
+    let event_links = catalog.take_event_links();
     let snapshot_elapsed = started.elapsed();
 
     let storage = storage.clone();
     let started = Instant::now();
     tokio::task::spawn_blocking(move || -> Result<(), StorageError> {
         storage.save_catalog_seen(&snapshot)?;
+        if let Some(links) = event_links {
+            storage.save_event_links(&links)?;
+        }
         if let Some(value) = active_cursor {
             storage.save_enrichment_cursor(&value)?;
         }
@@ -919,9 +1045,7 @@ async fn sync_newest_markets(
                 reached_known = true;
                 break;
             }
-            if let Ok(market) = compact_market(raw)
-                && catalog.upsert(market)
-            {
+            if upsert_gamma_market(catalog, raw).unwrap_or(false) {
                 changed += 1;
             }
         }
@@ -994,6 +1118,7 @@ async fn sync_incremental(
                 continue;
             }
             let updated_at = raw.updated_at.clone();
+            let event_id = gamma_event_id(&raw);
             let Ok(market) = compact_market(raw) else {
                 continue;
             };
@@ -1008,8 +1133,12 @@ async fn sync_incremental(
                     }
                 }
             }
+            let condition_id = market.condition_id;
             if catalog.upsert(market) {
                 changed += 1;
+            }
+            if let Some(event_id) = event_id {
+                catalog.link_event(event_id, &condition_id);
             }
         }
         if reached_previous {
@@ -1068,8 +1197,33 @@ struct GammaTag {
 
 #[derive(Debug, Deserialize)]
 struct GammaEvent {
+    /// Kept only to link V3 Neg Risk markets to their event
+    /// (`Catalog::link_event`).
+    #[serde(default)]
+    id: Option<String>,
     #[serde(default)]
     tags: Vec<GammaTag>,
+}
+
+/// The Gamma event a market belongs to, when it belongs to exactly one.
+fn gamma_event_id(raw: &GammaMarket) -> Option<u64> {
+    match raw.events.as_slice() {
+        [event] => event.id.as_deref()?.parse().ok().filter(|id| *id != 0),
+        _ => None,
+    }
+}
+
+/// `compact_market`, then the upsert and the event link. Returns whether the
+/// market's content changed.
+fn upsert_gamma_market(catalog: &Catalog, raw: GammaMarket) -> Result<bool, EnrichmentError> {
+    let event_id = gamma_event_id(&raw);
+    let market = compact_market(raw)?;
+    let condition_id = market.condition_id;
+    let changed = catalog.upsert(market);
+    if let Some(event_id) = event_id {
+        catalog.link_event(event_id, &condition_id);
+    }
+    Ok(changed)
 }
 
 fn string_list<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
@@ -1161,6 +1315,25 @@ pub fn parse_uint256(value: &str) -> Result<[u8; 32], EnrichmentError> {
         }
     }
     Ok(bytes)
+}
+
+/// A catalog filled, through the same path as a Gamma walk, from
+/// `testdata/gamma_v3_atomic_events.json`: the 6 sub-markets of Gamma event
+/// 1496120 and the 7 of event 1490777, as `/markets/keyset` returned them on
+/// 2026-12-04 (fields this service does not read were cut). Markets whose id
+/// is in `skip` are left out.
+#[cfg(test)]
+pub(crate) fn atomic_fixture_catalog(extra: Vec<MarketEnrichment>, skip: &[u64]) -> Catalog {
+    let page: GammaPage =
+        serde_json::from_str(include_str!("testdata/gamma_v3_atomic_events.json")).unwrap();
+    assert_eq!(page.markets.len(), 13);
+    let catalog = Catalog::new(extra);
+    for raw in page.markets {
+        if !skip.contains(&raw.id.parse().unwrap()) {
+            upsert_gamma_market(&catalog, raw).unwrap();
+        }
+    }
+    catalog
 }
 
 #[cfg(test)]
@@ -1401,6 +1574,105 @@ mod tests {
             Eviction::default()
         );
         server.abort();
+    }
+
+    fn group_ids(catalog: &Catalog, event_id: u64, max: usize) -> Result<Vec<u64>, &'static str> {
+        match catalog.atomic_group(event_id, max) {
+            AtomicGroup::Found(markets) => Ok(markets.iter().map(|m| m.market_id).collect()),
+            AtomicGroup::Incomplete => Err("incomplete"),
+            AtomicGroup::TooLarge => Err("too large"),
+        }
+    }
+
+    /// Real Gamma rows: the group comes back whole, in sub-market index
+    /// order (which here is also market id order).
+    #[test]
+    fn atomic_group_lists_every_sub_market_of_a_real_gamma_event() {
+        let catalog = atomic_fixture_catalog(vec![], &[]);
+        assert_eq!(
+            group_ids(&catalog, 1_496_120, 100),
+            Ok((7_538_186..=7_538_191).collect())
+        );
+        assert_eq!(
+            group_ids(&catalog, 1_490_777, 100),
+            Ok((7_510_971..=7_510_977).collect())
+        );
+        for market in match catalog.atomic_group(1_490_777, 100) {
+            AtomicGroup::Found(markets) => markets,
+            _ => unreachable!(),
+        } {
+            assert!(market.neg_risk);
+            assert_eq!(market.token_ids.len(), 2);
+            assert_ne!(market.token_ids[0], market.token_ids[1]);
+        }
+        // An event Gamma never listed.
+        assert_eq!(group_ids(&catalog, 42, 100), Err("incomplete"));
+    }
+
+    /// All or nothing: one sub-market missing (any index, also the first
+    /// and the last) gives no group at all.
+    #[test]
+    fn atomic_group_is_incomplete_when_any_sub_market_is_missing() {
+        for missing in [7_538_186, 7_538_188, 7_538_191] {
+            let catalog = atomic_fixture_catalog(vec![], &[missing]);
+            assert_eq!(
+                group_ids(&catalog, 1_496_120, 100),
+                Err("incomplete"),
+                "{missing}"
+            );
+            // The other event is not affected.
+            assert!(group_ids(&catalog, 1_490_777, 100).is_ok());
+        }
+    }
+
+    #[test]
+    fn atomic_group_over_the_limit_is_too_large() {
+        let catalog = atomic_fixture_catalog(vec![], &[]);
+        assert!(group_ids(&catalog, 1_496_120, 6).is_ok());
+        assert_eq!(group_ids(&catalog, 1_496_120, 5), Err("too large"));
+        assert_eq!(group_ids(&catalog, 1_490_777, 6), Err("too large"));
+    }
+
+    /// A market that says it belongs to an event whose sub-markets have a
+    /// different base id makes the event ambiguous: no group, for good.
+    #[test]
+    fn an_event_with_two_different_bases_never_gives_a_group() {
+        let catalog = atomic_fixture_catalog(vec![], &[]);
+        let foreign = catalog.get_by_market_id(7_510_971).unwrap().condition_id;
+        catalog.link_event(1_496_120, &foreign);
+        assert_eq!(group_ids(&catalog, 1_496_120, 100), Err("incomplete"));
+        // A V2 (hashed) condition id is not a link at all.
+        catalog.link_event(1_490_777, &[0xab; 32]);
+        assert!(group_ids(&catalog, 1_490_777, 100).is_ok());
+    }
+
+    /// Event links survive a restart through `event_links.json`.
+    #[test]
+    fn event_links_round_trip_through_storage() {
+        let dir = tempdir().unwrap();
+        let storage = Storage::open(dir.path()).unwrap();
+        assert!(storage.load_event_links().is_empty());
+
+        let catalog = atomic_fixture_catalog(vec![], &[]);
+        let links = catalog.take_event_links().expect("links changed");
+        assert_eq!(links.len(), 2);
+        assert!(catalog.take_event_links().is_none(), "nothing new to save");
+        storage.save_event_links(&links).unwrap();
+
+        // A new process: same markets from catalog.bin, links from the file.
+        let markets = catalog
+            .snapshot()
+            .into_iter()
+            .map(|(market, _)| (*market).clone())
+            .collect();
+        let restarted = Catalog::new(markets);
+        assert_eq!(group_ids(&restarted, 1_496_120, 100), Err("incomplete"));
+        restarted.restore_event_links(storage.load_event_links());
+        assert_eq!(
+            group_ids(&restarted, 1_496_120, 100),
+            Ok((7_538_186..=7_538_191).collect())
+        );
+        assert_eq!(group_ids(&restarted, 1_490_777, 100).unwrap().len(), 7);
     }
 
     #[test]

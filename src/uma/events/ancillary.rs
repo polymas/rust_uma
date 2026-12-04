@@ -6,6 +6,8 @@ use super::{DecodeError, common::PolymarketAncillary};
 /// UMA price identifier of every binary request (V2 and V3 alike),
 /// right-padded with zeros to 32 bytes.
 pub const IDENTIFIER_YES_OR_NO: [u8; 32] = *b"YES_OR_NO_QUERY\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+pub const IDENTIFIER_NUMERICAL: [u8; 32] =
+    *b"NUMERICAL\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
 
 /// The three fields this service reads from a V3 request's JSON rules.
 /// Borrowed and typed: everything else in the blob (title, description up to
@@ -34,11 +36,36 @@ struct V3Rules<'a> {
 /// with old market ids. `integration` keeps out any other platform UMA may
 /// later serve through the same reporter.
 pub fn v3_binary_market_id(identifier: &[u8; 32], raw: &[u8]) -> Option<u64> {
-    if identifier != &IDENTIFIER_YES_OR_NO {
-        return None;
+    match v3_target(identifier, raw)? {
+        V3Target::Market(id) => Some(id),
+        V3Target::Event(_) => None,
     }
+}
+
+/// What a V3 request's `integration_id` names.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum V3Target {
+    /// `YES_OR_NO_QUERY` + `type` 1: a Gamma **market** id.
+    Market(u64),
+    /// `NUMERICAL` + `type` 2 (atomic Neg Risk): a Gamma **event** id. Its
+    /// number space overlaps old market ids, so it must never be looked up
+    /// as a market id.
+    Event(u64),
+}
+
+/// The identifier and the JSON `type` must agree; any other combination is
+/// not a shape this service maps.
+pub fn v3_target(identifier: &[u8; 32], raw: &[u8]) -> Option<V3Target> {
+    let atomic = if identifier == &IDENTIFIER_YES_OR_NO {
+        false
+    } else if identifier == &IDENTIFIER_NUMERICAL {
+        true
+    } else {
+        return None;
+    };
     let rules: V3Rules<'_> = serde_json::from_slice(raw).ok()?;
-    if rules.kind != Some(1) || rules.integration.as_deref() != Some("polymarket") {
+    let expected_kind = if atomic { 2 } else { 1 };
+    if rules.kind != Some(expected_kind) || rules.integration.as_deref() != Some("polymarket") {
         return None;
     }
     let id = rules.integration_id?;
@@ -47,7 +74,12 @@ pub fn v3_binary_market_id(identifier: &[u8; 32], raw: &[u8]) -> Option<u64> {
     if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }
-    id.parse().ok().filter(|id| *id != 0)
+    let id: u64 = id.parse().ok().filter(|id| *id != 0)?;
+    Some(if atomic {
+        V3Target::Event(id)
+    } else {
+        V3Target::Market(id)
+    })
 }
 
 pub fn parse_ancillary(raw: &[u8]) -> Result<PolymarketAncillary, DecodeError> {

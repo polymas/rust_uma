@@ -43,6 +43,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         storage.load_catalog_rows()?,
         config.catalog_retention_days,
     ));
+    catalog.restore_event_links(storage.load_event_links());
     let events = Arc::new(EventHub::new(config.event_ring_capacity));
     // 弃权排除名单要在恢复 WAL 之前读回：算续传下限时要知道哪些事件当初被拦下了。
     let forfeit = Arc::new(ForfeitBlocklist::from_config(&config));
@@ -66,10 +67,9 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     for event in recovered {
         initial_sequence = initial_sequence.max(event.sequence);
         if event.enrichment.is_some()
-            && !forfeit.blocked_before(
-                &event.resolved_condition_id(),
-                event.event.chain().upstream_received_at_us,
-            )
+            && !event.condition_ids().any(|condition_id| {
+                forfeit.blocked_before(&condition_id, event.event.chain().upstream_received_at_us)
+            })
         {
             last_broadcast_sequence = last_broadcast_sequence.max(event.sequence);
         }
@@ -201,6 +201,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     info!(
         v3_mode = config.v3_mode.as_str(),
         v3_requesters = config.v3_requesters.len(),
+        v3_atomic = config.v3_atomic,
         "V3 (OracleAggregator / OOReporter) handling"
     );
     info!(address=%config.api_addr, recovered_events=initial_sequence, "rust_uma API listening");

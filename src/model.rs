@@ -278,6 +278,18 @@ pub struct EventRecord {
     /// than re-derived from a raw price at serialize time, since the raw
     /// price itself isn't part of this wire schema.
     pub price_outcome: PriceOutcome,
+    /// Set only for a request that settles several markets at once (V3
+    /// atomic Neg Risk). `enrichment` is then the winning sub-market and
+    /// this holds every other sub-market of the event, by ascending index.
+    /// `None` for every ordinary event.
+    pub multi: Option<MultiMarket>,
+}
+
+/// See `UmaEvent.related_markets` in proto/polyuma/wire/v1/uma.proto.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MultiMarket {
+    pub winner_index: u32,
+    pub others: Vec<Arc<MarketEnrichment>>,
 }
 
 impl EventRecord {
@@ -300,6 +312,16 @@ impl EventRecord {
             .unwrap_or_else(|| self.event.request().condition_id)
     }
 
+    /// Every condition id this record says something about: the top-level
+    /// one, then those of `multi`.
+    pub fn condition_ids(&self) -> impl Iterator<Item = [u8; 32]> + '_ {
+        std::iter::once(self.resolved_condition_id()).chain(
+            self.multi
+                .iter()
+                .flat_map(|multi| multi.others.iter().map(|market| market.condition_id)),
+        )
+    }
+
     pub fn to_proto(&self) -> pb::UmaEvent {
         let enrichment = self.enrichment.as_deref();
         let chain = self.event.chain();
@@ -309,7 +331,12 @@ impl EventRecord {
             event_type: self.event.kind().to_proto(),
             transaction_hash: chain.transaction_hash.to_vec(),
             log_index: chain.log_index,
-            market_id: self.event.market_id(),
+            // A multi-market request names a Gamma event, not a market: its
+            // top-level market is the winner the catalog resolved.
+            market_id: match (&self.multi, enrichment) {
+                (Some(_), Some(winner)) => winner.market_id,
+                _ => self.event.market_id(),
+            },
             condition_id: condition_id.to_vec(),
             token_ids: enrichment
                 .map(|v| v.token_ids.iter().map(|id| id.to_vec()).collect())
@@ -331,6 +358,24 @@ impl EventRecord {
                 .to_proto(),
             neg_risk: enrichment.is_some_and(|v| v.neg_risk),
             expires_at_unix: self.event.request().expires_at_unix,
+            related_markets: self
+                .multi
+                .iter()
+                .flat_map(|multi| multi.others.iter())
+                .map(|market| pb::RelatedMarket {
+                    market_id: market.market_id,
+                    condition_id: market.condition_id.to_vec(),
+                    token_ids: market.token_ids.iter().map(|id| id.to_vec()).collect(),
+                    // The request picks one winner; every other sub-market
+                    // resolves No. A dispute carries no answer at all.
+                    price_outcome: match self.event.kind() {
+                        EventKind::Propose => PriceOutcome::Token1,
+                        EventKind::Dispute => PriceOutcome::Unspecified,
+                    }
+                    .to_proto(),
+                })
+                .collect(),
+            winner_index: self.multi.as_ref().map_or(0, |multi| multi.winner_index),
         }
     }
 
@@ -356,6 +401,34 @@ impl EventRecord {
                 neg_risk: value.neg_risk,
             })
         });
+        // Same event, so the fields a `RelatedMarket` does not repeat equal
+        // the winner's. A malformed entry drops the whole record: a partial
+        // list must never be replayed.
+        let multi = match (&enrichment, value.related_markets.is_empty()) {
+            (Some(winner), false) => Some(MultiMarket {
+                winner_index: value.winner_index,
+                others: value
+                    .related_markets
+                    .iter()
+                    .map(|related| {
+                        Some(Arc::new(MarketEnrichment {
+                            market_id: related.market_id,
+                            condition_id: fixed::<32>(&related.condition_id)?,
+                            token_ids: related
+                                .token_ids
+                                .iter()
+                                .map(|v| fixed::<32>(v))
+                                .collect::<Option<Vec<_>>>()?,
+                            tag_ids: winner.tag_ids.clone(),
+                            category: winner.category,
+                            bet_type: winner.bet_type,
+                            neg_risk: winner.neg_risk,
+                        }))
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            }),
+            _ => None,
+        };
         let kind = EventKind::from_proto(value.event_type)?;
         let chain = ChainLog {
             block_number: 0,
@@ -369,7 +442,9 @@ impl EventRecord {
             condition_id,
             ancillary: PolymarketAncillary {
                 question_id: [0; 32],
-                market_id: (value.market_id != 0).then_some(value.market_id),
+                // A multi-market record's `market_id` is the winner's, taken
+                // from `enrichment` when it is written back out.
+                market_id: (value.market_id != 0 && multi.is_none()).then_some(value.market_id),
             },
             proposed_price: [0; 32],
             // Not on the wire. Nothing reads the route of a replayed record:
@@ -386,6 +461,7 @@ impl EventRecord {
             event,
             enrichment,
             price_outcome: PriceOutcome::from_proto(value.price_outcome),
+            multi,
         })
     }
 }
@@ -493,6 +569,7 @@ mod tests {
             event: test_uma_event(2, 42),
             enrichment: None,
             price_outcome: PriceOutcome::Token0,
+            multi: None,
         };
         let decoded = EventRecord::from_proto(record.to_proto()).unwrap();
         assert_eq!(decoded.sequence, 7);
@@ -574,6 +651,7 @@ mod tests {
             event,
             enrichment,
             price_outcome,
+            multi: None,
         };
         assert_eq!(record.resolved_condition_id(), gamma_condition_id);
 

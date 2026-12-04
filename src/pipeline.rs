@@ -11,10 +11,12 @@ use tracing::{debug, error, info, warn};
 
 use crate::{
     config::{Config, V3Mode},
-    enrichment::Catalog,
+    enrichment::{AtomicGroup, Catalog},
     forfeit::ForfeitBlocklist,
     hub::{EventHub, FrameHub},
-    model::{EventKey, EventKind, EventRecord, MarketEnrichment, PriceOutcome, hex_prefixed},
+    model::{
+        EventKey, EventKind, EventRecord, MarketEnrichment, MultiMarket, PriceOutcome, hex_prefixed,
+    },
     stats::{RouteCounts, Stats},
     storage::StorageCommand,
     uma::events::{
@@ -59,13 +61,23 @@ pub struct Processor {
     off_list_recent: Mutex<RecentLogs>,
 }
 
+/// Outcome of `Processor::resolve_atomic`.
+enum Atomic {
+    Found(Arc<MarketEnrichment>, MultiMarket),
+    /// The event or one of its sub-markets is not in the catalog.
+    Miss,
+    /// A price no sub-market answers to, or too many sub-markets.
+    Unsupported,
+}
+
 /// What becomes of one unique event. Exactly one applies; `RouteCounts` has
 /// a counter for each (plus `forfeit_blocked`, decided after `Deliver`).
 enum Fate {
-    /// Resolved and allowed out (subject to the forfeit blocklist).
-    Deliver(Arc<MarketEnrichment>),
+    /// Resolved and allowed out (subject to the forfeit blocklist). The
+    /// second field is set for a request that settles several markets.
+    Deliver(Arc<MarketEnrichment>, Option<MultiMarket>),
     /// V3, resolved, held back because `V3_MODE` is not `on`.
-    Shadow(Arc<MarketEnrichment>),
+    Shadow(Arc<MarketEnrichment>, Option<MultiMarket>),
     Miss,
     Unsupported,
     RouteMismatch,
@@ -74,8 +86,8 @@ enum Fate {
 impl Fate {
     fn as_str(&self) -> &'static str {
         match self {
-            Self::Deliver(_) => "deliver",
-            Self::Shadow(_) => "shadow",
+            Self::Deliver(..) => "deliver",
+            Self::Shadow(..) => "shadow",
             Self::Miss => "miss",
             Self::Unsupported => "unsupported",
             Self::RouteMismatch => "route_mismatch",
@@ -281,7 +293,14 @@ impl Processor {
             Route::V3(V3Shape::Binary) => {
                 market_id.and_then(|id| self.catalog.get_by_market_id(id))
             }
-            Route::V3(V3Shape::Unsupported) => None,
+            // Resolved further down, through the event index only.
+            Route::V3(V3Shape::Atomic { .. } | V3Shape::Unsupported) => None,
+        };
+        let atomic = match route {
+            Route::V3(V3Shape::Atomic { event_id }) if self.config.v3_atomic => {
+                Some(self.resolve_atomic(event_id, &decoded.request().proposed_price))
+            }
+            _ => None,
         };
         // The market a request resolves to must belong to the same stack as
         // its requester: a V3 request to a structured V3 condition id, a V2
@@ -292,11 +311,19 @@ impl Processor {
             .as_ref()
             .is_some_and(|market| is_v3_condition_id(&market.condition_id) != is_v3);
         let fate = match (route, found, mismatch) {
+            (Route::V3(V3Shape::Atomic { .. }), _, _) => match atomic {
+                Some(Atomic::Found(winner, multi)) => match self.config.v3_mode {
+                    V3Mode::On => Fate::Deliver(winner, Some(multi)),
+                    V3Mode::Shadow | V3Mode::Off => Fate::Shadow(winner, Some(multi)),
+                },
+                Some(Atomic::Miss) => Fate::Miss,
+                Some(Atomic::Unsupported) | None => Fate::Unsupported,
+            },
             (Route::V3(V3Shape::Unsupported), _, _) => Fate::Unsupported,
             (Route::V3(_), Some(_), true) => Fate::RouteMismatch,
             (Route::V3(_), Some(market), false) => match self.config.v3_mode {
-                V3Mode::On => Fate::Deliver(market),
-                V3Mode::Shadow | V3Mode::Off => Fate::Shadow(market),
+                V3Mode::On => Fate::Deliver(market, None),
+                V3Mode::Shadow | V3Mode::Off => Fate::Shadow(market, None),
             },
             // V2 is production traffic and this check is new: a mismatch
             // here is only reported, the event still goes out as before.
@@ -310,7 +337,7 @@ impl Processor {
                         "V2 request resolves to a V3 condition id: broadcasting unchanged, check the id spaces"
                     );
                 }
-                Fate::Deliver(market)
+                Fate::Deliver(market, None)
             }
             (_, None, _) => Fate::Miss,
         };
@@ -318,7 +345,7 @@ impl Processor {
         // out of the console's miss-rate alerts) until it is live traffic.
         let counts_as_enrichment = !is_v3 || self.config.v3_mode == V3Mode::On;
         match &fate {
-            Fate::Deliver(_) if counts_as_enrichment => {
+            Fate::Deliver(..) if counts_as_enrichment => {
                 self.record_recent_enrichment(true);
                 Stats::increment(&self.stats.enrichment_hits);
                 if market_id.is_some() {
@@ -336,14 +363,18 @@ impl Processor {
         // A DisputePrice's price is the value under dispute, not a fresh
         // answer — only a Propose's own price is a real signal (see
         // proto/polyuma/wire/v1/uma.proto's UmaEvent.price_outcome doc comment).
-        let price_outcome = match decoded.kind() {
-            EventKind::Propose => {
+        let price_outcome = match (decoded.kind(), route) {
+            // The top-level market of an atomic request is its winner, which
+            // resolves Yes whatever the numeric price is (`k * 1e18`: read as
+            // a binary price, k = 0 would say token 1).
+            (EventKind::Propose, Route::V3(V3Shape::Atomic { .. })) => PriceOutcome::Token0,
+            (EventKind::Propose, _) => {
                 PriceOutcome::from_propose_price(&decoded.request().proposed_price)
             }
-            EventKind::Dispute => PriceOutcome::Unspecified,
+            (EventKind::Dispute, _) => PriceOutcome::Unspecified,
         };
         match &fate {
-            Fate::Deliver(_) => {}
+            Fate::Deliver(..) => {}
             Fate::Miss => {
                 // At `warn!` (not `debug!`) deliberately: this is the only record
                 // of the event — an enrichment miss is no longer broadcast (see
@@ -369,7 +400,7 @@ impl Processor {
                     "enrichment miss: not broadcasting, logged locally only"
                 );
             }
-            Fate::Shadow(market) => {
+            Fate::Shadow(market, multi) => {
                 // The whole point of shadow mode: this line is what gets
                 // checked against Gamma's final results before going live.
                 info!(
@@ -381,6 +412,8 @@ impl Processor {
                     condition_id = %hex_prefixed(&market.condition_id),
                     price_outcome = ?price_outcome,
                     neg_risk = market.neg_risk,
+                    related_markets = multi.as_ref().map_or(0, |multi| multi.others.len()),
+                    winner_index = multi.as_ref().map(|multi| multi.winner_index),
                     expires_at_unix = decoded.request().expires_at_unix,
                     "v3 shadow: resolved, not broadcasting"
                 );
@@ -415,18 +448,19 @@ impl Processor {
         // other fate is stored the way a miss is, so the journal, the resume
         // cursor computed from it at startup (`main.rs`) and any replay all
         // agree it was never sent.
-        let (enrichment, fate) = match fate {
-            Fate::Deliver(market) => (Some(market), FateKind::Deliver),
-            Fate::Shadow(_) => (None, FateKind::Shadow),
-            Fate::Miss => (None, FateKind::Miss),
-            Fate::Unsupported => (None, FateKind::Unsupported),
-            Fate::RouteMismatch => (None, FateKind::RouteMismatch),
+        let (enrichment, multi, fate) = match fate {
+            Fate::Deliver(market, multi) => (Some(market), multi, FateKind::Deliver),
+            Fate::Shadow(..) => (None, None, FateKind::Shadow),
+            Fate::Miss => (None, None, FateKind::Miss),
+            Fate::Unsupported => (None, None, FateKind::Unsupported),
+            Fate::RouteMismatch => (None, None, FateKind::RouteMismatch),
         };
         let record = Arc::new(EventRecord {
             sequence,
             event: decoded,
             enrichment,
             price_outcome,
+            multi,
         });
         if !self.events.insert(record.clone()) {
             Stats::increment(&self.stats.duplicates);
@@ -468,7 +502,11 @@ impl Processor {
         }
         // 电竞弃权排除名单：这场比赛有局被判弃权，结果可能因争议反转，不广播。
         // 和 miss 一样照样进去重环与 WAL；只是一次读锁 + HashMap 查询，不碰网络。
-        if let Some(match_id) = self.forfeit.lookup(&record.resolved_condition_id()) {
+        // 一个请求决定多个子市场时，任何一个子市场在名单里都整条不发。
+        let blocked = record
+            .condition_ids()
+            .find_map(|condition_id| self.forfeit.lookup(&condition_id));
+        if let Some(match_id) = blocked {
             self.forfeit.record_blocked(&record, match_id);
             warn!(
                 tx = %raw.transaction_hash,
@@ -489,6 +527,44 @@ impl Processor {
         if self.batch_tx.send(record).await.is_err() {
             error!("batch pipeline stopped");
         }
+    }
+
+    /// Maps an atomic Neg Risk request to its winner and the other
+    /// sub-markets. `price` is `k * 1e18`: sub-market `k` resolves Yes. For a
+    /// dispute it is the price under dispute, so the same winner comes out.
+    fn resolve_atomic(&self, event_id: u64, price: &[u8; 32]) -> Atomic {
+        const E18: u128 = 1_000_000_000_000_000_000;
+        // The contract rejects a negative price, one that is not a multiple
+        // of 1e18 and an index past the last sub-market
+        // (`OOReporterModule._getSettledResult`): such a proposal can sit on
+        // the oracle but can never settle a market.
+        if price[..16].iter().any(|byte| *byte != 0) {
+            return Atomic::Unsupported;
+        }
+        let value = u128::from_be_bytes(price[16..].try_into().expect("16 bytes"));
+        if value % E18 != 0 {
+            return Atomic::Unsupported;
+        }
+        let winner_index = value / E18;
+        let mut markets = match self
+            .catalog
+            .atomic_group(event_id, crate::config::V3_ATOMIC_MAX_MARKETS)
+        {
+            AtomicGroup::Found(markets) => markets,
+            AtomicGroup::Incomplete => return Atomic::Miss,
+            AtomicGroup::TooLarge => return Atomic::Unsupported,
+        };
+        if winner_index >= markets.len() as u128 {
+            return Atomic::Unsupported;
+        }
+        let winner = markets.remove(winner_index as usize);
+        Atomic::Found(
+            winner,
+            MultiMarket {
+                winner_index: winner_index as u32,
+                others: markets,
+            },
+        )
     }
 
     /// Pushes one outcome into the trailing window and republishes the
@@ -1162,6 +1238,309 @@ mod tests {
                 assert!(record.enrichment.is_none());
             }
         }
+    }
+
+    // ---- Atomic Neg Risk with `V3_ATOMIC=true`: the same two real logs, and the
+    // real Gamma sub-markets of their events (`enrichment::atomic_fixture_catalog`).
+    // Gamma's final results: event 1496120 → market 7538187 Yes, event
+    // 1490777 → market 7510976 Yes, every other sub-market No. ----
+
+    fn atomic_processor(
+        mode: V3Mode,
+        skip: &[u64],
+        forfeit: Arc<ForfeitBlocklist>,
+    ) -> (
+        Processor,
+        mpsc::Receiver<Arc<EventRecord>>,
+        mpsc::Receiver<StorageCommand>,
+    ) {
+        // The old market whose id equals event id 1496120 is in the catalog.
+        let mut old_v2 = colliding_market();
+        old_v2.market_id = 1_496_120;
+        let catalog = crate::enrichment::atomic_fixture_catalog(vec![old_v2], skip);
+        let (mut processor, batch_rx, storage_rx) = v3_processor(mode, catalog);
+        let mut config = (*processor.config).clone();
+        config.v3_atomic = true;
+        processor.config = Arc::new(config);
+        processor.forfeit = forfeit;
+        (processor, batch_rx, storage_rx)
+    }
+
+    #[tokio::test]
+    async fn v3_atomic_broadcasts_the_winner_on_top_and_every_other_sub_market_in_the_list() {
+        let (processor, mut batch_rx, _storage_rx) =
+            atomic_processor(V3Mode::On, &[], Arc::new(ForfeitBlocklist::disabled()));
+        feed(&processor, &["atomic_price_1", "atomic_price_5"]).await;
+
+        use crate::wire::pb::{EnrichmentStatus, PriceOutcome as Pb};
+        let mut sent = Vec::new();
+        while let Ok(record) = batch_rx.try_recv() {
+            // What a subscriber gets, and what a replay after restart gives.
+            let proto = record.to_proto();
+            let replayed = EventRecord::from_proto(proto.clone()).unwrap().to_proto();
+            assert_eq!(replayed, proto);
+            sent.push(proto);
+        }
+        assert_eq!(sent.len(), 2);
+
+        for (event, winner, winner_index, others) in [
+            (
+                &sent[0],
+                7_538_187u64,
+                1u32,
+                vec![7_538_186u64, 7_538_188, 7_538_189, 7_538_190, 7_538_191],
+            ),
+            (
+                &sent[1],
+                7_510_976,
+                5,
+                vec![
+                    7_510_971, 7_510_972, 7_510_973, 7_510_974, 7_510_975, 7_510_977,
+                ],
+            ),
+        ] {
+            // Top level: what a subscriber that knows nothing of the list
+            // reads. A plain "token 0 of this market wins" — true.
+            assert_eq!(event.event_type, EventKind::Propose.to_proto());
+            assert_eq!(event.market_id, winner);
+            assert_eq!(event.enrichment_status, EnrichmentStatus::Hit as i32);
+            assert_eq!(event.price_outcome, Pb::Token0 as i32);
+            assert_eq!(event.token_ids.len(), 2);
+            assert!(event.neg_risk);
+            assert_ne!(event.expires_at_unix, 0);
+            assert_eq!(event.winner_index, winner_index);
+            // The winner's own condition id: sub-market index in bytes 29..31.
+            assert_eq!(event.condition_id[0], 2);
+            assert_eq!(
+                u16::from_be_bytes([event.condition_id[29], event.condition_id[30]]) as u32,
+                winner_index
+            );
+
+            // The list: every other sub-market, each with its own ids, No.
+            let listed: Vec<u64> = event.related_markets.iter().map(|m| m.market_id).collect();
+            assert_eq!(listed, others);
+            let mut conditions = vec![event.condition_id.clone()];
+            for related in &event.related_markets {
+                assert_eq!(related.price_outcome, Pb::Token1 as i32);
+                assert_eq!(related.token_ids.len(), 2);
+                assert_eq!(related.condition_id.len(), 32);
+                // Same event: same base, another index.
+                assert_eq!(related.condition_id[..29], event.condition_id[..29]);
+                assert!(!event.token_ids.contains(&related.token_ids[0]));
+                assert!(!event.token_ids.contains(&related.token_ids[1]));
+                conditions.push(related.condition_id.clone());
+            }
+            conditions.sort();
+            conditions.dedup();
+            assert_eq!(conditions.len(), others.len() + 1);
+        }
+
+        let v3 = processor.stats.routes.snapshot().v3.total;
+        assert_eq!((v3.events, v3.broadcast, v3.unsupported), (2, 2, 0));
+        assert_eq!((v3.misses, v3.route_mismatch), (0, 0));
+    }
+
+    /// A subscriber built before fields 17 and 18 existed decodes the same
+    /// bytes into a correct single-market event.
+    #[tokio::test]
+    async fn v3_atomic_event_read_by_an_old_schema_is_a_correct_single_market_event() {
+        /// `UmaEvent` as of wire v1.0.0 — the copy uma_trader compiles in.
+        #[derive(Clone, PartialEq, prost::Message)]
+        struct OldUmaEvent {
+            #[prost(uint64, tag = "1")]
+            sequence: u64,
+            #[prost(int32, tag = "2")]
+            event_type: i32,
+            #[prost(uint64, tag = "5")]
+            market_id: u64,
+            #[prost(bytes = "vec", tag = "6")]
+            condition_id: Vec<u8>,
+            #[prost(bytes = "vec", repeated, tag = "7")]
+            token_ids: Vec<Vec<u8>>,
+            #[prost(int32, tag = "11")]
+            enrichment_status: i32,
+            #[prost(int32, tag = "12")]
+            price_outcome: i32,
+            #[prost(bool, tag = "15")]
+            neg_risk: bool,
+        }
+
+        use prost::Message as _;
+        let (processor, mut batch_rx, _storage_rx) =
+            atomic_processor(V3Mode::On, &[], Arc::new(ForfeitBlocklist::disabled()));
+        feed(&processor, &["atomic_price_1"]).await;
+        let new = batch_rx.try_recv().unwrap().to_proto();
+        let old = OldUmaEvent::decode(new.encode_to_vec().as_slice()).unwrap();
+
+        assert_eq!(old.market_id, 7_538_187);
+        assert_eq!(old.condition_id, new.condition_id);
+        assert_eq!(old.token_ids, new.token_ids);
+        assert_eq!(old.token_ids.len(), 2);
+        assert_eq!(
+            old.price_outcome,
+            crate::wire::pb::PriceOutcome::Token0 as i32
+        );
+        assert!(old.neg_risk);
+    }
+
+    /// One sub-market not in the catalog: nothing goes out for that event,
+    /// not even the winner (a partial list reads as "these are all").
+    #[tokio::test]
+    async fn v3_atomic_with_an_incomplete_group_is_a_miss_and_is_not_broadcast() {
+        // 7538190 is a loser of event 1496120; 7510976 the winner of 1490777.
+        let (processor, mut batch_rx, mut storage_rx) = atomic_processor(
+            V3Mode::On,
+            &[7_538_190, 7_510_976],
+            Arc::new(ForfeitBlocklist::disabled()),
+        );
+        feed(&processor, &["atomic_price_1", "atomic_price_5"]).await;
+
+        assert!(batch_rx.try_recv().is_err());
+        let v3 = processor.stats.routes.snapshot().v3.total;
+        assert_eq!((v3.events, v3.misses, v3.broadcast), (2, 2, 0));
+        while let Ok(StorageCommand::Event(record)) = storage_rx.try_recv() {
+            assert!(record.enrichment.is_none());
+            assert!(record.multi.is_none());
+            assert!(record.to_proto().related_markets.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn v3_atomic_in_shadow_mode_resolves_but_does_not_broadcast() {
+        let (processor, mut batch_rx, _storage_rx) =
+            atomic_processor(V3Mode::Shadow, &[], Arc::new(ForfeitBlocklist::disabled()));
+        feed(&processor, &["atomic_price_1", "atomic_price_5"]).await;
+
+        assert!(batch_rx.try_recv().is_err());
+        let v3 = processor.stats.routes.snapshot().v3.total;
+        assert_eq!((v3.events, v3.shadowed, v3.broadcast), (2, 2, 0));
+    }
+
+    /// A price the contract cannot settle on (not a whole multiple of 1e18,
+    /// negative, or an index past the last sub-market) maps to nothing.
+    #[tokio::test]
+    async fn v3_atomic_price_that_names_no_sub_market_is_unsupported() {
+        let (processor, _batch_rx, _storage_rx) =
+            atomic_processor(V3Mode::On, &[], Arc::new(ForfeitBlocklist::disabled()));
+        let price = |value: u128| {
+            let mut word = [0u8; 32];
+            word[16..].copy_from_slice(&value.to_be_bytes());
+            word
+        };
+        const E18: u128 = 1_000_000_000_000_000_000;
+        // Event 1496120 has 6 sub-markets: indexes 0 to 5.
+        for index in 0..6u128 {
+            match processor.resolve_atomic(1_496_120, &price(index * E18)) {
+                Atomic::Found(winner, multi) => {
+                    assert_eq!(winner.market_id, 7_538_186 + index as u64);
+                    assert_eq!(multi.winner_index, index as u32);
+                    assert_eq!(multi.others.len(), 5);
+                    assert!(multi.others.iter().all(|m| m.market_id != winner.market_id));
+                }
+                _ => panic!("index {index} must resolve"),
+            }
+        }
+        let mut high_bits = price(E18);
+        high_bits[0] = 1;
+        for bad in [
+            price(6 * E18),
+            price(E18 / 2),
+            price(E18 + 1),
+            price(1),
+            [0xff; 32], // -1
+            high_bits,
+        ] {
+            assert!(
+                matches!(
+                    processor.resolve_atomic(1_496_120, &bad),
+                    Atomic::Unsupported
+                ),
+                "{}",
+                hex::encode(bad)
+            );
+        }
+        // An event the catalog does not know is a miss, whatever the price.
+        assert!(matches!(
+            processor.resolve_atomic(42, &price(E18)),
+            Atomic::Miss
+        ));
+    }
+
+    /// No atomic Neg Risk request had been disputed on chain when this was
+    /// written, so this DisputePrice log is DERIVED, not captured: the real
+    /// `atomic_price_1` propose with the topic and the data layout of the
+    /// real `dispute_first` (identifier, timestamp, offset 0x80, price,
+    /// ancillary). Replace it with a real log once one exists.
+    #[tokio::test]
+    async fn v3_atomic_dispute_covers_every_sub_market_and_carries_no_outcome() {
+        let propose = v3_logs("atomic_price_1").remove(0);
+        let mut dispute = v3_logs("dispute_first").remove(0);
+        let data = propose.data.trim_start_matches("0x");
+        let word = |index: usize| &data[index * 64..(index + 1) * 64];
+        // ProposePrice keeps the ancillary at offset 0xc0 (word 6).
+        assert_eq!(usize::from_str_radix(word(2), 16).unwrap(), 0xc0);
+        dispute.data = format!(
+            "0x{}{}{:064x}{}{}",
+            word(0),
+            word(1),
+            0x80,
+            word(3),
+            &data[6 * 64..]
+        );
+        dispute.topics[1] = propose.topics[1].clone();
+        dispute.topics[2] = propose.topics[2].clone();
+
+        let (processor, mut batch_rx, _storage_rx) =
+            atomic_processor(V3Mode::On, &[], Arc::new(ForfeitBlocklist::disabled()));
+        processor.process(propose, T * 1_000_000, "test").await;
+        processor.process(dispute, T * 1_000_000, "test").await;
+
+        let proposed = batch_rx.try_recv().unwrap().to_proto();
+        let disputed = batch_rx.try_recv().unwrap().to_proto();
+        use crate::wire::pb::PriceOutcome as Pb;
+        assert_eq!(disputed.event_type, EventKind::Dispute.to_proto());
+        assert_eq!(disputed.price_outcome, Pb::Unspecified as i32);
+        assert_eq!(disputed.expires_at_unix, 0);
+        // Same markets, in the same places, as the proposal under dispute.
+        assert_eq!(disputed.market_id, proposed.market_id);
+        assert_eq!(disputed.condition_id, proposed.condition_id);
+        assert_eq!(disputed.winner_index, proposed.winner_index);
+        assert_eq!(disputed.related_markets.len(), 5);
+        for (after, before) in disputed
+            .related_markets
+            .iter()
+            .zip(&proposed.related_markets)
+        {
+            assert_eq!(after.condition_id, before.condition_id);
+            assert_eq!(after.token_ids, before.token_ids);
+            assert_eq!(after.price_outcome, Pb::Unspecified as i32);
+        }
+    }
+
+    /// A forfeited match that covers any sub-market — here one that is only
+    /// in the list — holds the whole event back.
+    #[tokio::test]
+    async fn v3_atomic_is_held_back_when_any_sub_market_is_on_the_forfeit_list() {
+        let forfeit = Arc::new(ForfeitBlocklist::enabled_for_test());
+        let listed_only =
+            crate::enrichment::atomic_fixture_catalog(vec![], &[]).get_by_market_id(7_538_190);
+        use crate::forfeit::pb;
+        forfeit.apply(&pb::ForfeitEvent {
+            sequence: 1,
+            pandascore_match_id: 77,
+            lookup_status: pb::LookupStatus::Matched as i32,
+            condition_ids: vec![listed_only.unwrap().condition_id.to_vec()],
+            ..Default::default()
+        });
+        let (processor, mut batch_rx, _storage_rx) =
+            atomic_processor(V3Mode::On, &[], forfeit.clone());
+        feed(&processor, &["atomic_price_1", "atomic_price_5"]).await;
+
+        // Event 1490777 is not affected.
+        let sent = batch_rx.try_recv().unwrap();
+        assert_eq!(sent.to_proto().market_id, 7_510_976);
+        assert!(batch_rx.try_recv().is_err());
+        assert_eq!(forfeit.blocked_events_total(), 1);
     }
 
     /// Second line of defence, should the shape check ever let one through:

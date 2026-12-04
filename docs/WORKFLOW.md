@@ -48,6 +48,15 @@
   - 三道闸，任何一道不过就不广播：requester 在 `V3_REQUESTERS`；identifier 是
     `YES_OR_NO_QUERY` 且 JSON `type` 是 1 且 `integration` 是 `polymarket`；查到的市场是 V3 的
     结构化 condition id（`is_v3_condition_id`）。
+  - **原子 NegRisk 由 `V3_ATOMIC` 单独控制**，默认 `false`（计入 `unsupported`，不推）。这类请求的
+    identifier 是 `NUMERICAL`、JSON `type` 是 2，`integration_id` 是 Gamma **event** id（和旧的
+    market id 撞号，绝不能按 market id 查）；价格是 `下标 × 1e18`。打开后一条事件带全部子市场
+    （`UmaEvent.related_markets`，协议 v1.2.0），顶层是胜出的子市场。全有或全无：子市场个数取自
+    condition id 的 arity 字节，目录缺任何一个就不推；超过 100 个不推；任何一个子市场在弃权名单
+    里不推。
+  - event 到子市场的关联来自 Gamma 行里的 `events[0].id`，存在数据目录的 `event_links.json`
+    （`catalog.bin` 格式没有变）。新装或刚升级的实例要等一轮全量对账（最长 6 小时）才有关联，
+    之前原子请求是 `misses`。先确认 `misses` 不再因为这个增长，再开 `V3_ATOMIC=true`。
   - **不要放宽第二道闸。** 原子 NegRisk（`NUMERICAL`，`type` 2）的 `integration_id` 是 Gamma 的
     event id，数值会撞上旧 market id（`1496120` 既是 2026-11 的票房事件，也是 2026-03 的 Valorant
     市场）。要支持它得按 event 展开，不能当 market id 查。

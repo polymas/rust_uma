@@ -49,11 +49,14 @@ pub enum V3Shape {
     /// a binary or incremental Neg Risk request. `integration_id` is a Gamma
     /// market id and the price convention equals V2's (1e18 = token 0).
     Binary,
-    /// Anything else. The case that exists on chain today is atomic Neg
-    /// Risk: identifier `NUMERICAL`, JSON `type` 2, price `k * 1e18` = the
-    /// k-th condition wins, and `integration_id` is a Gamma **event** id
-    /// whose number collides with old market ids (1496120 is both a 2026-11
-    /// box-office event and a 2026-03 Valorant market). Never broadcast.
+    /// Atomic Neg Risk: identifier `NUMERICAL`, JSON `type` 2. One request
+    /// settles a whole Gamma event: price `k * 1e18` means the condition
+    /// with index `k` resolves Yes and every other one No.
+    /// `integration_id` is a Gamma **event** id whose number collides with
+    /// old market ids (1496120 is both a 2026-11 event and a 2026-03
+    /// Valorant market), so it is only ever looked up in the event index.
+    Atomic { event_id: u64 },
+    /// Anything else. Never broadcast.
     Unsupported,
 }
 

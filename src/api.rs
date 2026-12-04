@@ -92,6 +92,8 @@ struct HealthResponse {
     off_list_emitters: Vec<OffListEmitterView>,
     /// `V3_MODE`: "off", "shadow" or "on".
     v3_mode: &'static str,
+    /// `V3_ATOMIC`: whether atomic Neg Risk requests are mapped.
+    v3_atomic: bool,
     route_stats: RouteStatsView,
     last_upstream_received_at_us: u64,
     last_broadcast_at_us: u64,
@@ -147,6 +149,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         off_list_catalog_hits_total: state.stats.off_list_catalog_hits.load(Ordering::Relaxed),
         off_list_emitters: off_list_emitters(&state.stats),
         v3_mode: state.config.v3_mode.as_str(),
+        v3_atomic: state.config.v3_atomic,
         route_stats: route_stats(&state.stats),
         last_upstream_received_at_us: state
             .stats

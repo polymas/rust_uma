@@ -8,7 +8,7 @@ use sha3::{Digest, Keccak256};
 use thiserror::Error;
 
 use self::{
-    ancillary::{parse_ancillary, v3_binary_market_id},
+    ancillary::{V3Target, parse_ancillary, v3_target},
     common::{ChainLog, PriceRequest, Route, UmaEvent, V3Shape},
 };
 
@@ -166,11 +166,16 @@ fn parse_request(
         // The JSON rules are the only source of a market id on this route. A
         // text `market_id:` that happens to appear inside the rules (they
         // embed free-form descriptions) must not be picked up.
-        ancillary.market_id = v3_binary_market_id(&word(data, 0), raw_ancillary);
-        Route::V3(if ancillary.market_id.is_some() {
-            V3Shape::Binary
-        } else {
-            V3Shape::Unsupported
+        // `market_id` stays `None` for an atomic request: its id names a
+        // Gamma event, and must not reach any market-id lookup.
+        ancillary.market_id = None;
+        Route::V3(match v3_target(&word(data, 0), raw_ancillary) {
+            Some(V3Target::Market(id)) => {
+                ancillary.market_id = Some(id);
+                V3Shape::Binary
+            }
+            Some(V3Target::Event(event_id)) => V3Shape::Atomic { event_id },
+            None => V3Shape::Unsupported,
         })
     } else {
         Route::V2
@@ -543,14 +548,25 @@ pub(crate) mod tests {
 
     /// Atomic Neg Risk: identifier NUMERICAL, JSON `type` 2. Its
     /// `integration_id` (1496120, 1490777) is a Gamma *event* id; the same
-    /// numbers are old Gamma *market* ids. It must come out with no
-    /// market id at all.
+    /// numbers are old Gamma *market* ids. It must come out as an event
+    /// id, with no market id at all, and with the price as proposed.
     #[test]
-    fn v3_atomic_neg_risk_is_unsupported_and_carries_no_market_id() {
-        for name in ["atomic_price_1", "atomic_price_5"] {
+    fn v3_atomic_neg_risk_carries_an_event_id_and_no_market_id() {
+        for (name, event_id, winner) in [
+            ("atomic_price_1", 1_496_120, 1u64),
+            ("atomic_price_5", 1_490_777, 5),
+        ] {
             let event = decode_v3(&v3_logs(name)[0]);
-            assert_eq!(event.route(), Route::V3(V3Shape::Unsupported), "{name}");
+            assert_eq!(
+                event.route(),
+                Route::V3(V3Shape::Atomic { event_id }),
+                "{name}"
+            );
             assert_eq!(event.request().ancillary.market_id, None, "{name}");
+            assert_eq!(event.market_id(), 0, "{name}");
+            let mut price = [0u8; 32];
+            price[16..].copy_from_slice(&(u128::from(winner) * 10u128.pow(18)).to_be_bytes());
+            assert_eq!(event.request().proposed_price, price, "{name}");
         }
     }
 

@@ -71,6 +71,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         storage.load_catalog_rows()?,
         config.catalog_retention_days,
     ));
+    catalog.restore_event_links(storage.load_event_links());
     let events = Arc::new(EventHub::new(config.event_ring_capacity));
     // WAL 恢复，与 main.rs 相同：读不了就当空历史，不让一个旧文件拖垮启动。
     let recovered = storage

@@ -105,6 +105,7 @@ mod tests {
             event: test_uma_event(2, 4),
             enrichment: None,
             price_outcome: PriceOutcome::Unspecified,
+            multi: None,
         })
     }
 
