@@ -17,7 +17,7 @@
 
 <!-- 新条目加在这行下面 -->
 
-## v0.15.0（2026-12-04）
+## v0.15.0（2026-12-04，1ecc109）
 - **识别 Polymarket V3 市场的 UMA 请求，先以影子模式运行**（`src/uma/events/`、`src/pipeline.rs`、
   `src/config.rs`）：
   - 背景：V3 市场（OracleAggregator）的体育、电竞、价格类仍然在同一个 Managed OO 上提案和挑战，
