@@ -13,6 +13,46 @@ use url::Url;
 pub const KNOWN_UMA_ORACLE_ADDRESSES: &str =
     "0x2c0367a9db231ddebd88a94b4f6461a6e47c58b1,0xeE3Afe347D5C74317041E2618C49534dAf887c24";
 
+/// UMA's `PolymarketOOReporter` proxy on Polygon: the requester of every
+/// Polymarket V3 (OracleAggregator) market that resolves through UMA.
+/// Default for `V3_REQUESTERS`.
+pub const KNOWN_V3_REQUESTERS: &str = "0x53703dd6129d723066b6362510e5ae2fecd48218";
+
+/// What to do with requests from `V3_REQUESTERS`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum V3Mode {
+    /// Not recognised: no `market_id`, skipped and counted in
+    /// `foreign_requests_skipped_total` (the behaviour before V3 support).
+    Off,
+    /// Decoded, resolved, counted, logged and journaled — never broadcast.
+    Shadow,
+    /// Broadcast like V2 events.
+    On,
+}
+
+impl V3Mode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Shadow => "shadow",
+            Self::On => "on",
+        }
+    }
+}
+
+impl FromStr for V3Mode {
+    type Err = ();
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "shadow" => Ok(Self::Shadow),
+            "on" => Ok(Self::On),
+            _ => Err(()),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub api_addr: SocketAddr,
@@ -70,6 +110,10 @@ pub struct Config {
     /// Eviction runs after each successful reconciliation walk; 0 disables it.
     pub catalog_retention_days: u64,
     pub require_market_id: bool,
+    /// `V3_MODE`. Defaults to `off`: turning V3 on is a deliberate step.
+    pub v3_mode: V3Mode,
+    /// `V3_REQUESTERS`. Only consulted when `v3_mode` is not `Off`.
+    pub v3_requesters: Vec<[u8; 20]>,
     pub ws_write_timeout: Duration,
     /// Shared-secret query token gating `/dashboard` and `/uma/v1/dashboard-data`.
     /// `None` (unset) leaves those routes closed — the monitoring panel refuses
@@ -128,6 +172,8 @@ pub(crate) fn test_config() -> Config {
         catalog_reconcile_interval: Duration::from_secs(3600),
         catalog_retention_days: 14,
         require_market_id: false,
+        v3_mode: V3Mode::Off,
+        v3_requesters: Vec::new(),
         ws_write_timeout: Duration::from_secs(5),
         dashboard_token: None,
         forfeit_feed_url: None,
@@ -138,6 +184,14 @@ pub(crate) fn test_config() -> Config {
 }
 
 impl Config {
+    /// The requesters to decode as V3 — none while `V3_MODE=off`.
+    pub fn active_v3_requesters(&self) -> &[[u8; 20]] {
+        match self.v3_mode {
+            V3Mode::Off => &[],
+            V3Mode::Shadow | V3Mode::On => &self.v3_requesters,
+        }
+    }
+
     pub fn from_env() -> Result<Self, ConfigError> {
         let extra_wss_urls: Vec<String> = nonempty("WSS_RPC_LIST")
             .map(|raw| {
@@ -230,6 +284,14 @@ impl Config {
             ),
             catalog_retention_days: parse("CATALOG_RETENTION_DAYS", "14")?,
             require_market_id: parse_bool("REQUIRE_MARKET_ID", true)?,
+            v3_mode: parse("V3_MODE", "off")?,
+            v3_requesters: nonempty("V3_REQUESTERS")
+                .unwrap_or_else(|| KNOWN_V3_REQUESTERS.to_owned())
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|value| parse_fixed_hex::<20>("V3_REQUESTERS", value))
+                .collect::<Result<Vec<_>, _>>()?,
             ws_write_timeout: Duration::from_millis(parse("WS_WRITE_TIMEOUT_MS", "5000")?),
             dashboard_token: nonempty("DASHBOARD_TOKEN"),
             forfeit_feed_url: nonempty("FORFEIT_FEED_URL"),

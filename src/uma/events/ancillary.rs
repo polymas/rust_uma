@@ -1,6 +1,54 @@
+use serde::Deserialize;
 use sha3::{Digest, Keccak256};
 
 use super::{DecodeError, common::PolymarketAncillary};
+
+/// UMA price identifier of every binary request (V2 and V3 alike),
+/// right-padded with zeros to 32 bytes.
+pub const IDENTIFIER_YES_OR_NO: [u8; 32] = *b"YES_OR_NO_QUERY\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+
+/// The three fields this service reads from a V3 request's JSON rules.
+/// Borrowed and typed: everything else in the blob (title, description up to
+/// ~5 KB, res_data) is skipped by serde without being allocated.
+///
+/// Real shape, identical across all 20402 registrations of 2026-11-27..12-04:
+/// `{"type":1,"title":…,"description":…,"integration_id":"7554418",
+///   "res_data":[[0,"Under"],[1,"Over"],[0.5,"cancel"]],"product_spec":"",
+///   "integration":"polymarket"}`.
+#[derive(Deserialize)]
+struct V3Rules<'a> {
+    #[serde(rename = "type")]
+    kind: Option<u64>,
+    #[serde(borrow)]
+    integration_id: Option<std::borrow::Cow<'a, str>>,
+    #[serde(borrow)]
+    integration: Option<std::borrow::Cow<'a, str>>,
+}
+
+/// Gamma market id of a V3 request, or `None` when the request is not a
+/// shape this service maps (see `common::V3Shape`). Only ever called for a
+/// requester in `V3_REQUESTERS`.
+///
+/// All three conditions are needed. `identifier` and `type` together keep
+/// atomic Neg Risk out — its `integration_id` is an event id that collides
+/// with old market ids. `integration` keeps out any other platform UMA may
+/// later serve through the same reporter.
+pub fn v3_binary_market_id(identifier: &[u8; 32], raw: &[u8]) -> Option<u64> {
+    if identifier != &IDENTIFIER_YES_OR_NO {
+        return None;
+    }
+    let rules: V3Rules<'_> = serde_json::from_slice(raw).ok()?;
+    if rules.kind != Some(1) || rules.integration.as_deref() != Some("polymarket") {
+        return None;
+    }
+    let id = rules.integration_id?;
+    // Digits only: `"7554418"`. No sign, no whitespace, no leading '+'
+    // (`str::parse::<u64>` would accept the latter).
+    if id.is_empty() || !id.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    id.parse().ok().filter(|id| *id != 0)
+}
 
 pub fn parse_ancillary(raw: &[u8]) -> Result<PolymarketAncillary, DecodeError> {
     let text = std::str::from_utf8(raw).map_err(|_| DecodeError::AncillaryUtf8)?;
@@ -56,6 +104,42 @@ mod tests {
     fn parses_polymarket_business_fields() {
         let value = parse_ancillary(b"q: Will it happen? res_data: p1: 0, p2: 1, p3: 0.5, p4: -1, market_id: 42, initializer: 1111111111111111111111111111111111111111").unwrap();
         assert_eq!(value.market_id, Some(42));
+    }
+
+    /// Hot-path cost of the one thing V3 adds: `cargo test --release
+    /// v3_rules_parse_cost -- --ignored --nocapture`. Measures the largest
+    /// real ancillary in the fixtures.
+    #[test]
+    #[ignore = "timing, run by hand"]
+    fn v3_rules_parse_cost() {
+        let logs: std::collections::HashMap<String, Vec<crate::uma::events::RpcLog>> =
+            serde_json::from_str(include_str!("testdata/v3_requests.json")).unwrap();
+        let mut rules: Vec<Vec<u8>> = logs
+            .values()
+            .flatten()
+            .map(|raw| {
+                let data = hex::decode(&raw.data[2..]).unwrap();
+                let offset = u64::from_be_bytes(data[88..96].try_into().unwrap()) as usize;
+                let length =
+                    u64::from_be_bytes(data[offset + 24..offset + 32].try_into().unwrap()) as usize;
+                data[offset + 32..offset + 32 + length].to_vec()
+            })
+            .collect();
+        rules.sort_by_key(Vec::len);
+        for sample in [&rules[0], &rules[rules.len() / 2], &rules[rules.len() - 1]] {
+            let rounds = 200_000;
+            let started = std::time::Instant::now();
+            let mut found = 0;
+            for _ in 0..rounds {
+                found += v3_binary_market_id(&IDENTIFIER_YES_OR_NO, std::hint::black_box(sample))
+                    .is_some() as u32;
+            }
+            println!(
+                "{} bytes: {:?} per parse ({found} hits)",
+                sample.len(),
+                started.elapsed() / rounds
+            );
+        }
     }
 
     #[test]

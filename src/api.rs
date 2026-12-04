@@ -23,7 +23,7 @@ use crate::{
     enrichment::Catalog,
     forfeit::{ForfeitBlocklist, ForfeitView},
     hub::{EventHub, FrameHub, FrameReadError},
-    stats::Stats,
+    stats::{ROUTE_BUCKET_SECONDS, ROUTE_WINDOW_BUCKETS, RouteCounts, Stats},
 };
 
 const SUBPROTOCOL: &str = "uma.pb.v1";
@@ -90,6 +90,9 @@ struct HealthResponse {
     off_list_events_total: u64,
     off_list_catalog_hits_total: u64,
     off_list_emitters: Vec<OffListEmitterView>,
+    /// `V3_MODE`: "off", "shadow" or "on".
+    v3_mode: &'static str,
+    route_stats: RouteStatsView,
     last_upstream_received_at_us: u64,
     last_broadcast_at_us: u64,
     subscribers: u64,
@@ -143,6 +146,8 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         off_list_events_total: state.stats.off_list_events.load(Ordering::Relaxed),
         off_list_catalog_hits_total: state.stats.off_list_catalog_hits.load(Ordering::Relaxed),
         off_list_emitters: off_list_emitters(&state.stats),
+        v3_mode: state.config.v3_mode.as_str(),
+        route_stats: route_stats(&state.stats),
         last_upstream_received_at_us: state
             .stats
             .last_upstream_received_at_us
@@ -274,10 +279,26 @@ async fn metrics(State(state): State<AppState>) -> Response {
             state.forfeit.blocked_events_total(),
         ),
     ];
-    let body = values
+    let mut body = values
         .into_iter()
         .map(|(name, value)| format!("{name} {value}\n"))
         .collect::<String>();
+    // Per-route totals (counters since `route_stats.since_unix`).
+    let routes = state.stats.routes.snapshot();
+    for (route, counts) in [("v2", routes.v2.total), ("v3", routes.v3.total)] {
+        for (fate, value) in [
+            ("broadcast", counts.broadcast),
+            ("shadowed", counts.shadowed),
+            ("miss", counts.misses),
+            ("unsupported", counts.unsupported),
+            ("route_mismatch", counts.route_mismatch),
+            ("forfeit_blocked", counts.forfeit_blocked),
+        ] {
+            body.push_str(&format!(
+                "rust_uma_route_events_total{{route=\"{route}\",fate=\"{fate}\"}} {value}\n"
+            ));
+        }
+    }
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/plain; version=0.0.4")
@@ -347,6 +368,9 @@ struct DashboardData {
     off_list_events_total: u64,
     off_list_catalog_hits_total: u64,
     off_list_emitters: Vec<OffListEmitterView>,
+    /// `V3_MODE`: "off", "shadow" or "on".
+    v3_mode: &'static str,
+    route_stats: RouteStatsView,
     /// 电竞弃权排除名单：订阅状态、名单明细、最近被拦下的事件。
     forfeit: ForfeitView,
 }
@@ -362,6 +386,37 @@ struct OffListEmitterView {
     last_seen_at_us: u64,
     last_hit_market_id: u64,
     last_hit_tx: String,
+}
+
+/// Unique events per settlement route. `total` counts since `since_unix`
+/// (kept across restarts); `last_24h` is a rolling window by processing time.
+#[derive(Serialize)]
+struct RouteStatsView {
+    since_unix: u64,
+    window_seconds: u64,
+    v2: RouteView,
+    v3: RouteView,
+}
+
+#[derive(Serialize)]
+struct RouteView {
+    total: RouteCounts,
+    last_24h: RouteCounts,
+}
+
+fn route_stats(stats: &crate::stats::Stats) -> RouteStatsView {
+    let snapshot = stats.routes.snapshot();
+    let now_unix = crate::wire::now_us() / 1_000_000;
+    let view = |tally: &crate::stats::RouteTally| RouteView {
+        total: tally.total,
+        last_24h: tally.last_24h(now_unix),
+    };
+    RouteStatsView {
+        since_unix: snapshot.since_unix,
+        window_seconds: ROUTE_BUCKET_SECONDS * ROUTE_WINDOW_BUCKETS,
+        v2: view(&snapshot.v2),
+        v3: view(&snapshot.v3),
+    }
 }
 
 fn off_list_emitters(stats: &crate::stats::Stats) -> Vec<OffListEmitterView> {
@@ -459,6 +514,8 @@ async fn dashboard_data(
         off_list_events_total: state.stats.off_list_events.load(Ordering::Relaxed),
         off_list_catalog_hits_total: state.stats.off_list_catalog_hits.load(Ordering::Relaxed),
         off_list_emitters: off_list_emitters(&state.stats),
+        v3_mode: state.config.v3_mode.as_str(),
+        route_stats: route_stats(&state.stats),
         rpc_source_race: {
             let map = state
                 .stats

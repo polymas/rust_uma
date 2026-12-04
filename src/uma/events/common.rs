@@ -26,12 +26,48 @@ pub struct PolymarketAncillary {
     pub market_id: Option<u64>,
 }
 
+/// Which Polymarket settlement stack a request belongs to. Decided at decode
+/// time from the requester address alone (`V3_REQUESTERS`), never guessed
+/// from the ancillary text.
+///
+/// - `V2`: the UmaCtfAdapter family. Ancillary is text carrying
+///   `market_id: N`; the adapter writes the result to ConditionalTokens.
+/// - `V3`: UMA's OOReporter (`0x53703dd6…8218`) acting for Polymarket's
+///   OracleAggregator. Ancillary is JSON; `integration_id` is the Gamma
+///   market id for the binary shapes. See 知识库
+///   `Polymarket/rust_uma 接入 V3 调研与过渡设计-2026-12-04.md`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Route {
+    V2,
+    V3(V3Shape),
+}
+
+/// Whether a V3 request has a shape this service can map to one market.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum V3Shape {
+    /// `YES_OR_NO_QUERY`, JSON `type` 1, `integration` "polymarket":
+    /// a binary or incremental Neg Risk request. `integration_id` is a Gamma
+    /// market id and the price convention equals V2's (1e18 = token 0).
+    Binary,
+    /// Anything else. The case that exists on chain today is atomic Neg
+    /// Risk: identifier `NUMERICAL`, JSON `type` 2, price `k * 1e18` = the
+    /// k-th condition wins, and `integration_id` is a Gamma **event** id
+    /// whose number collides with old market ids (1496120 is both a 2026-11
+    /// box-office event and a 2026-03 Valorant market). Never broadcast.
+    Unsupported,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PriceRequest {
     pub requester: [u8; 20],
     pub condition_id: [u8; 32],
     pub ancillary: PolymarketAncillary,
     pub proposed_price: [u8; 32],
+    pub route: Route,
+    /// Unix seconds at which the proposal's liveness ends, from
+    /// `ProposePrice.expirationTimestamp`. 0 for a dispute (the event has no
+    /// such field) and for records rebuilt from an older WAL.
+    pub expires_at_unix: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -76,5 +112,9 @@ impl UmaEvent {
 
     pub fn market_id(&self) -> u64 {
         self.request().ancillary.market_id.unwrap_or_default()
+    }
+
+    pub fn route(&self) -> Route {
+        self.request().route
     }
 }

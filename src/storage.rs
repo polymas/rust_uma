@@ -16,7 +16,7 @@ use tracing::{error, warn};
 use crate::{
     hub::EventHub,
     model::{BetType, Category, EventRecord, MarketEnrichment},
-    stats::{EnrichmentStatsSnapshot, Stats},
+    stats::{EnrichmentStatsSnapshot, RouteStatsSnapshot, Stats},
     wire::pb,
 };
 
@@ -408,6 +408,24 @@ impl Storage {
             serde_json::to_vec(snapshot).map_err(|_| StorageError::Format("enrichment stats"))?;
         atomic_write(&self.enrichment_stats_path(), &bytes)
     }
+
+    fn route_stats_path(&self) -> PathBuf {
+        self.dir.join("route_stats.json")
+    }
+
+    /// Per-route event counts (`stats::RouteStats`). `None` when the file is
+    /// absent or unreadable: these are dashboard figures, a damaged file
+    /// restarts the count instead of stopping the service.
+    pub fn load_route_stats(&self) -> Option<RouteStatsSnapshot> {
+        let bytes = fs::read(self.route_stats_path()).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn save_route_stats(&self, snapshot: &RouteStatsSnapshot) -> Result<(), StorageError> {
+        let bytes =
+            serde_json::to_vec(snapshot).map_err(|_| StorageError::Format("route stats"))?;
+        atomic_write(&self.route_stats_path(), &bytes)
+    }
 }
 
 /// Reads the optional last-seen trailer. `Ok(None)`: the file ends right
@@ -469,6 +487,7 @@ pub async fn run_storage_writer(
     };
     let mut uma_cursor = storage.load_uma_cursor().ok().flatten().unwrap_or_default();
     let mut last_enrichment_snapshot = EnrichmentStatsSnapshot::default();
+    let mut route_stats_saved = tokio::time::Instant::now();
     let mut flush = tokio::time::interval(Duration::from_secs(1));
     flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -484,6 +503,11 @@ pub async fn run_storage_writer(
                     error!(%error, uma_cursor, "save UMA cursor");
                 }
                 last_enrichment_snapshot = persist_enrichment_stats(&storage, &stats, last_enrichment_snapshot);
+                // Up to 288 buckets of JSON: not worth rewriting every second.
+                if route_stats_saved.elapsed() >= ROUTE_STATS_SAVE_INTERVAL {
+                    route_stats_saved = tokio::time::Instant::now();
+                    persist_route_stats(&storage, &stats);
+                }
             }
             command = commands.recv() => {
                 match command {
@@ -509,6 +533,17 @@ pub async fn run_storage_writer(
         let _ = storage.save_uma_cursor(uma_cursor);
     }
     persist_enrichment_stats(&storage, &stats, last_enrichment_snapshot);
+    persist_route_stats(&storage, &stats);
+}
+
+const ROUTE_STATS_SAVE_INTERVAL: Duration = Duration::from_secs(10);
+
+fn persist_route_stats(storage: &Storage, stats: &Stats) {
+    if let Some(snapshot) = stats.routes.take_dirty()
+        && let Err(error) = storage.save_route_stats(&snapshot)
+    {
+        error!(%error, "save route stats");
+    }
 }
 
 /// Reads the current all-time enrichment counters off `stats` and persists
@@ -959,6 +994,38 @@ mod tests {
         assert!(dir.path().join("enrichment.cursor").is_file());
         assert!(dir.path().join("enrichment_closed.cursor").is_file());
         assert!(dir.path().join("uma.cursor").is_file());
+    }
+
+    #[test]
+    fn route_stats_round_trip_and_a_damaged_file_restarts_the_count() {
+        use crate::stats::{RouteCounts, RouteStats};
+        let directory = tempfile::tempdir().unwrap();
+        let storage = Storage::open(directory.path()).unwrap();
+        assert!(storage.load_route_stats().is_none());
+
+        let stats = RouteStats::default();
+        stats.restore(Default::default(), 1_796_400_000);
+        let counts = RouteCounts {
+            events: 1,
+            proposes: 1,
+            shadowed: 1,
+            ..Default::default()
+        };
+        stats.record(true, 1_796_400_100, &counts);
+        let snapshot = stats.take_dirty().unwrap();
+        storage.save_route_stats(&snapshot).unwrap();
+        assert_eq!(storage.load_route_stats().unwrap(), snapshot);
+
+        // A restart resumes both the total and the 24-hour window.
+        let restarted = RouteStats::default();
+        restarted.restore(storage.load_route_stats().unwrap(), 1_796_500_000);
+        let resumed = restarted.snapshot();
+        assert_eq!(resumed.since_unix, 1_796_400_000);
+        assert_eq!(resumed.v3.total, counts);
+        assert_eq!(resumed.v3.last_24h(1_796_400_200), counts);
+
+        fs::write(directory.path().join("route_stats.json"), b"{not json").unwrap();
+        assert!(storage.load_route_stats().is_none());
     }
 
     #[test]

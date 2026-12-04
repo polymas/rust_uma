@@ -26,21 +26,22 @@ flowchart TD
         BF["backfill_range (仅 HTTP)\n启动时一次 + 每次重连后补拉断线窗口"]
     end
 
-    DEC["uma/events/\ndecode_signal_log\nProposePrice / DisputePrice"]
+    DEC["uma/events/\ndecode_signal_log_with\nProposePrice / DisputePrice\nrequester 决定走 V2（文本 market_id）\n还是 V3（JSON integration_id）"]
     DROP["丢弃\n(+ duplicates 计数)"]
 
     subgraph HOT[" 热路径 — 禁止同步网络请求 "]
         direction TB
         DEDUP{"EventHub 去重\n(tx_hash, log_index)"}
-        RESOLVE["Catalog::resolve\nmarket_id 优先 → 链上推导兜底"]
+        RESOLVE["查目录（本地内存）\nV2：market_id 优先 → 链上推导兜底\nV3：只按 integration_id"]
+        GATE{"路由闸 + V3_MODE\nV3 请求必须落在 V3 结构化 id\nshadow：只记录不广播"}
         ERING[("EventHub\n事件环")]
         BATCH["run_batcher\n阻塞等第一条 · 非阻塞捎带\n(无定时窗口)"]
         BLK{"弃权排除名单\nForfeitBlocklist::lookup\n(读锁 + HashMap)"}
         ENC["encode_frame\nProtobuf +（超阈值）Zstd"]
         FRING[("FrameHub\n预编码帧环")]
 
-        DEDUP -->|新事件| RESOLVE --> ERING
-        ERING -->|"仅富化命中\n(miss 只落 WAL/HTTPAPI，不广播)"| BLK
+        DEDUP -->|新事件| RESOLVE --> GATE --> ERING
+        ERING -->|"仅富化命中且允许广播\n(miss / V3 影子 / 不支持的形状\n只落 WAL 和日志，不广播)"| BLK
         BLK -->|"不在名单"| BATCH --> ENC --> FRING
     end
 

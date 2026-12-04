@@ -4,7 +4,7 @@ use serde::Serialize;
 
 use crate::{
     uma::events::common::{
-        ChainLog, DisputePrice, PolymarketAncillary, PriceRequest, ProposePrice, UmaEvent,
+        ChainLog, DisputePrice, PolymarketAncillary, PriceRequest, ProposePrice, Route, UmaEvent,
     },
     wire::pb,
 };
@@ -330,6 +330,7 @@ impl EventRecord {
                 .map_or(BetType::Unspecified, |v| v.bet_type)
                 .to_proto(),
             neg_risk: enrichment.is_some_and(|v| v.neg_risk),
+            expires_at_unix: self.event.request().expires_at_unix,
         }
     }
 
@@ -371,6 +372,10 @@ impl EventRecord {
                 market_id: (value.market_id != 0).then_some(value.market_id),
             },
             proposed_price: [0; 32],
+            // Not on the wire. Nothing reads the route of a replayed record:
+            // routing decisions are made once, at live decode.
+            route: Route::V2,
+            expires_at_unix: value.expires_at_unix,
         };
         let event = match kind {
             EventKind::Propose => UmaEvent::ProposePrice(ProposePrice { chain, request }),
@@ -403,6 +408,8 @@ pub(crate) fn test_uma_event(transaction_byte: u8, market_id: u64) -> UmaEvent {
                 market_id: Some(market_id),
             },
             proposed_price: [5; 32],
+            route: Route::V2,
+            expires_at_unix: 0,
         },
     })
 }

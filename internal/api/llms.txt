@@ -143,6 +143,30 @@ adapter 合约），但那只是"能反推、不权威"的信号，Gamma 自己�
 miss 时恒为 `false`（跟其它富化字段一样遵守"miss 就是 miss"，不代表这条市
 场真的不是 Neg Risk）。
 
+## expires_at_unix：提案的挑战期结束时刻
+
+`UmaEvent.expires_at_unix`（字段 16，Unix 秒）原样取自链上 `ProposePrice` 事件的
+`expirationTimestamp`。它是链上数据，富化 miss 时也有值。
+
+- 不要假设挑战期固定是 2 小时。经 Polymarket OracleAggregator 结算的市场（下称 V3，
+  `condition_id` 是以 `0x01` / `0x02` 开头的结构化 id）按请求在 10 分钟到 2 小时之间选定。
+- `0` 表示“未提供”，不是“已过期”：`EVENT_TYPE_DISPUTE` 恒为 0（链上事件没有这个字段），
+  服务端从旧版本 journal 回放的事件也是 0。
+- 旧客户端不认识这个字段时会直接忽略，不需要升级。
+
+## V3 市场（OracleAggregator）
+
+V3 市场的 UMA 请求由 UMA 的 OOReporter（`0x53703dd6129d723066b6362510e5ae2fecd48218`）发起，
+仍然在同一个 Managed OO 上提案和挑战。服务端用 `V3_MODE` 控制：
+
+- `off`（默认）：不识别，计入 `foreign_requests_skipped_total`。
+- `shadow`：解码、查目录、计数、写日志，不广播。
+- `on`：和旧市场一样广播。`price_outcome` 语义不变（`1e18` → `token_ids[0]`）。
+
+V3 事件在 wire 上没有单独的标记：看 `condition_id` / `token_ids` 的结构即可区分（V3 的 token id
+是 condition id 把最后 1 字节换成 outcome 下标）。原子 NegRisk（UMA identifier 是 `NUMERICAL`，
+一个请求决定整个事件）不广播。
+
 ## WebSocket
 
 端点：
@@ -303,6 +327,8 @@ GET /uma/v1/dashboard-data?token=<DASHBOARD_TOKEN>
 - `events_decoded_total`
 - `decode_errors_total`（日志本身格式错误：hex/ABI/topic/UTF-8 解析失败）
 - `foreign_requests_skipped_total`（格式正常但 ancillary 没有 `market_id` 的请求：其他项目共用同一个 UMA 合约，按设计跳过，不算错误）
+- `v3_mode`（`off` / `shadow` / `on`）
+- `route_stats`（按结算路径分开的唯一事件数。`v2` 和 `v3` 各有 `total` 和 `last_24h`，字段：`events`、`proposes`、`disputes`、`broadcast`、`shadowed`、`misses`、`unsupported`、`route_mismatch`、`forfeit_blocked`；后六项之和等于 `events`。`total` 从 `since_unix` 起累计并跨重启保留；`last_24h` 按处理时间滚动）
 - `duplicates_total`
 - `enrichment_hits_total`
 - `enrichment_misses_total`

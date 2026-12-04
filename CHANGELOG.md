@@ -17,6 +17,34 @@
 
 <!-- 新条目加在这行下面 -->
 
+## v0.15.0（2026-12-04）
+- **识别 Polymarket V3 市场的 UMA 请求，先以影子模式运行**（`src/uma/events/`、`src/pipeline.rs`、
+  `src/config.rs`）：
+  - 背景：V3 市场（OracleAggregator）的体育、电竞、价格类仍然在同一个 Managed OO 上提案和挑战，
+    requester 换成了 UMA 的 OOReporter `0x53703dd6…8218`，ancillary 是 JSON、没有 `market_id`。
+    以前这类请求全部计入 `foreign_requests_skipped_total` 后跳过（生产已累计约 2 万条，最近 24 小时
+    2676 个提案）。v0.13.2 把这个 requester 记成“其他项目”，那个说法作废。
+  - 映射：JSON 里的 `integration_id` 就是 Gamma market id（7 天 6708 个二元提案里 6703 个在 Gamma
+    查到，全部是 V3 市场），所以只多一次本地 JSON 解析，没有新的网络请求。实测每次解析
+    0.4–0.8 微秒（M 系列 Mac，release）。
+  - 三道闸，任何一道不过就不广播：requester 在 `V3_REQUESTERS`；identifier 是 `YES_OR_NO_QUERY`
+    且 `type` 是 1 且 `integration` 是 `polymarket`；查到的市场是 V3 的结构化 condition id。
+    第二道闸挡住原子 NegRisk：它的 `integration_id` 是 event id，会撞上旧 market id。
+  - 新配置 `V3_MODE=off|shadow|on`，默认 `off`（行为和 v0.14.1 相同）。`shadow` 下 V3 事件走完
+    解码和目录查询，写日志（`v3 shadow: resolved, not broadcasting`）和 WAL，不广播，也不计入全局
+    富化命中率。提案和争议走同一条路径，一起生效。
+  - V2 请求的行为不变。唯一新增：V2 请求查到 V3 结构化 id 时打一条 WARN，照常广播。
+  - 回归测试用 2026-12-04 抓的 17 条真实链上日志（`src/uma/events/testdata/v3_requests.json`）。
+- **wire 新增 `expires_at_unix`（字段 16）**：提案的挑战期结束时刻，取自链上
+  `ProposePrice.expirationTimestamp`。V3 的 liveness 在 10 分钟到 2 小时之间，不再固定 2 小时。
+  争议事件和旧 WAL 回放的事件是 0。协议版本 `polyuma/wire/v1.1.0`，只加字段，旧下游不用升级。
+- **按结算路径统计事件数**（`src/stats.rs`、`src/storage.rs`、`src/api.rs`、
+  `internal/console/index.html`）：`/healthz`、`/uma/v1/dashboard-data` 新增 `v3_mode` 和
+  `route_stats`（V2 / V3 各自的唯一事件数、提案、争议、已广播、影子命中、未命中、不支持的形状、
+  路由不匹配、弃权拦截；每项有累计和近 24 小时）。累计跨重启保留（`route_stats.json`），从本版本
+  首次启动开始算。uma-console 面板新增“结算版本 V2 / V3”卡，实时事件表新增“挑战期到”一列。
+  `/metrics` 新增 `rust_uma_route_events_total{route,fate}`。
+
 ## v0.14.1（2026-11-19，66167ee）
 - **上游 WSS 连接的四个缺口**（`src/uma/rpc.rs`）：
   - 建连和等 `eth_subscribe` 确认各加 10 秒超时。以前端点接了连接却不回应时，这一路会永远卡住、

@@ -8,8 +8,8 @@ use sha3::{Digest, Keccak256};
 use thiserror::Error;
 
 use self::{
-    ancillary::parse_ancillary,
-    common::{ChainLog, PriceRequest, UmaEvent},
+    ancillary::{parse_ancillary, v3_binary_market_id},
+    common::{ChainLog, PriceRequest, Route, UmaEvent, V3Shape},
 };
 
 pub const TOPIC_PROPOSE_PRICE: &str =
@@ -77,16 +77,55 @@ pub fn decode_signal_log(
     allowed_emitters: &[[u8; 20]],
     require_market_id: bool,
 ) -> Result<UmaEvent, DecodeError> {
+    decode_signal_log_with(
+        raw,
+        received_at_us,
+        &DecodeOptions {
+            allowed_emitters,
+            require_market_id,
+            v3_requesters: &[],
+        },
+    )
+}
+
+pub struct DecodeOptions<'a> {
+    pub allowed_emitters: &'a [[u8; 20]],
+    pub require_market_id: bool,
+    /// Requesters whose requests are Polymarket V3 (UMA's OOReporter). Empty
+    /// = V3 handling off: such a request has no `market_id` and falls out as
+    /// `MissingMarketId`, exactly as before V3 support existed.
+    pub v3_requesters: &'a [[u8; 20]],
+}
+
+/// `decode_signal_log` plus V3 routing. A request from a `v3_requesters`
+/// address always decodes to `Route::V3(..)` and is never rejected for a
+/// missing `market_id`: an unsupported shape comes back as a normal event
+/// with `market_id == None`, so the pipeline can deduplicate it before
+/// counting it (a decode error is counted once per delivered copy).
+pub fn decode_signal_log_with(
+    raw: &RpcLog,
+    received_at_us: u64,
+    options: &DecodeOptions<'_>,
+) -> Result<UmaEvent, DecodeError> {
     let emitter = decode_fixed::<20>(&raw.address, "address")?;
+    let allowed_emitters = options.allowed_emitters;
     if !allowed_emitters.is_empty() && !allowed_emitters.iter().any(|allowed| allowed == &emitter) {
         return Err(DecodeError::Emitter);
     }
+    let v3 = options.v3_requesters;
     let event = match raw.topics.first().map(|topic| topic.to_ascii_lowercase()) {
-        Some(topic) if topic == TOPIC_PROPOSE_PRICE => propose_price::parse(raw, received_at_us)?,
-        Some(topic) if topic == TOPIC_DISPUTE_PRICE => dispute_price::parse(raw, received_at_us)?,
+        Some(topic) if topic == TOPIC_PROPOSE_PRICE => {
+            propose_price::parse(raw, received_at_us, v3)?
+        }
+        Some(topic) if topic == TOPIC_DISPUTE_PRICE => {
+            dispute_price::parse(raw, received_at_us, v3)?
+        }
         _ => return Err(DecodeError::Topic),
     };
-    if require_market_id && event.market_id() == 0 {
+    if matches!(event.route(), Route::V3(_)) {
+        return Ok(event);
+    }
+    if options.require_market_id && event.market_id() == 0 {
         return Err(DecodeError::MissingMarketId {
             requester: event.request().requester,
         });
@@ -113,15 +152,49 @@ fn build_chain(raw: &RpcLog, received_at_us: u64) -> Result<ChainLog, DecodeErro
     })
 }
 
-fn parse_request(raw: &RpcLog, data: &[u8]) -> Result<PriceRequest, DecodeError> {
+/// `expires_at_unix` is the caller's: only ProposePrice carries it.
+fn parse_request(
+    raw: &RpcLog,
+    data: &[u8],
+    v3_requesters: &[[u8; 20]],
+    expires_at_unix: u64,
+) -> Result<PriceRequest, DecodeError> {
     let requester = topic_address(&raw.topics[1])?;
-    let ancillary = parse_ancillary(dynamic_word(data, 2)?)?;
+    let raw_ancillary = dynamic_word(data, 2)?;
+    let mut ancillary = parse_ancillary(raw_ancillary)?;
+    let route = if v3_requesters.contains(&requester) {
+        // The JSON rules are the only source of a market id on this route. A
+        // text `market_id:` that happens to appear inside the rules (they
+        // embed free-form descriptions) must not be picked up.
+        ancillary.market_id = v3_binary_market_id(&word(data, 0), raw_ancillary);
+        Route::V3(if ancillary.market_id.is_some() {
+            V3Shape::Binary
+        } else {
+            V3Shape::Unsupported
+        })
+    } else {
+        Route::V2
+    };
     Ok(PriceRequest {
         condition_id: derive_binary_condition_id(&requester, &ancillary.question_id),
         requester,
         ancillary,
         proposed_price: word(data, 3),
+        route,
+        expires_at_unix,
     })
+}
+
+/// V3 ids are structured, not hashes (Polymarket `Ids.sol`):
+/// `[module(1) | baseHash(16) | arity(2) | reserved(8) | resolutionChain(2) |
+/// conditionIndex(2) | outcome(1)]`. Module is 1 (binary) or 2 (Neg Risk);
+/// reserved and resolutionChain are zero, and so is a condition id's outcome
+/// byte. A keccak-derived V2 id passes this by chance with probability
+/// ~2^-95, where a first-byte test alone would misread 1 in 128.
+pub fn is_v3_condition_id(condition_id: &[u8; 32]) -> bool {
+    matches!(condition_id[0], 1 | 2)
+        && condition_id[19..29].iter().all(|byte| *byte == 0)
+        && condition_id[31] == 0
 }
 
 /// CTF condition ID for Polymarket's binary UMA adapters:
@@ -194,9 +267,9 @@ fn decode_hex(value: &str, field: &'static str) -> Result<Vec<u8>, DecodeError> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::uma::events::common::UmaEvent;
+    use crate::{model::EventKind, uma::events::common::UmaEvent};
 
     fn abi_word(value: u64) -> [u8; 32] {
         let mut word = [0_u8; 32];
@@ -389,5 +462,204 @@ mod tests {
             let event = decode_signal_log(raw, 1, &[], false).unwrap();
             assert_eq!(event.market_id(), 0);
         }
+    }
+
+    // ---- Polymarket V3 (OracleAggregator via UMA's OOReporter) ----
+    //
+    // `testdata/v3_requests.json`: real logs of the Managed OO
+    // 0x2c0367a9…58b1 with requester 0x53703dd6…8218, fetched with
+    // `eth_getTransactionReceipt` on 2026-12-04 and unmodified. Expected
+    // market ids and condition ids were cross-checked against
+    // https://gamma-api.polymarket.com/markets/<id> in the same session.
+    //
+    //   binary_propose_token0         tx 0xa2f1ead9…c30b, 11 proposes in one tx
+    //   neg_risk_incremental_propose  tx 0x848cbecb…8c6f, log 604
+    //   tie_propose                   tx 0xb167b20b…14c0, log 416
+    //   dispute_first / dispute_second  tx 0x6ea273f2…692c / 0xa183c19d…8565
+    //   atomic_price_1 / atomic_price_5 tx 0x06e4e937…f70d / 0x2faab97a…6f64
+
+    pub(crate) const V3_REQUESTER: &str = "0x53703dd6129d723066b6362510e5ae2fecd48218";
+
+    pub(crate) fn v3_logs(name: &str) -> Vec<RpcLog> {
+        let mut all: std::collections::HashMap<String, Vec<RpcLog>> =
+            serde_json::from_str(include_str!("testdata/v3_requests.json")).unwrap();
+        all.remove(name).expect("fixture name")
+    }
+
+    fn decode_v3(raw: &RpcLog) -> UmaEvent {
+        let requester = decode_fixed::<20>(V3_REQUESTER, "requester").unwrap();
+        decode_signal_log_with(
+            raw,
+            1,
+            &DecodeOptions {
+                allowed_emitters: &[],
+                require_market_id: true,
+                v3_requesters: &[requester],
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn v3_binary_proposes_take_the_market_id_from_integration_id() {
+        let logs = v3_logs("binary_propose_token0");
+        assert_eq!(logs.len(), 11);
+        // (log index, Gamma market id) for the first three of the batch.
+        let expected = [(497, 7_554_418), (507, 7_554_415), (517, 7_551_170)];
+        for (raw, (log_index, market_id)) in logs.iter().zip(expected) {
+            let event = decode_v3(raw);
+            assert_eq!(event.kind(), EventKind::Propose);
+            assert_eq!(event.chain().log_index, log_index);
+            assert_eq!(event.route(), Route::V3(V3Shape::Binary));
+            assert_eq!(event.market_id(), market_id);
+            assert_eq!(event.request().expires_at_unix, 1_796_355_970);
+        }
+        // Every log of the batch decodes, each to its own market.
+        let mut ids: Vec<u64> = logs.iter().map(|raw| decode_v3(raw).market_id()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 11);
+    }
+
+    #[test]
+    fn v3_incremental_neg_risk_and_tie_and_disputes_decode_as_binary_shape() {
+        for (name, market_id) in [
+            ("neg_risk_incremental_propose", 7_363_565),
+            ("tie_propose", 7_545_901),
+            ("dispute_first", 7_492_178),
+            ("dispute_second", 7_492_178),
+        ] {
+            let logs = v3_logs(name);
+            assert_eq!(logs.len(), 1, "{name}");
+            let event = decode_v3(&logs[0]);
+            assert_eq!(event.route(), Route::V3(V3Shape::Binary), "{name}");
+            assert_eq!(event.market_id(), market_id, "{name}");
+            let dispute = name.starts_with("dispute");
+            assert_eq!(event.kind() == EventKind::Dispute, dispute, "{name}");
+            // Only a propose carries an expiration.
+            assert_eq!(event.request().expires_at_unix == 0, dispute, "{name}");
+        }
+    }
+
+    /// Atomic Neg Risk: identifier NUMERICAL, JSON `type` 2. Its
+    /// `integration_id` (1496120, 1490777) is a Gamma *event* id; the same
+    /// numbers are old Gamma *market* ids. It must come out with no
+    /// market id at all.
+    #[test]
+    fn v3_atomic_neg_risk_is_unsupported_and_carries_no_market_id() {
+        for name in ["atomic_price_1", "atomic_price_5"] {
+            let event = decode_v3(&v3_logs(name)[0]);
+            assert_eq!(event.route(), Route::V3(V3Shape::Unsupported), "{name}");
+            assert_eq!(event.request().ancillary.market_id, None, "{name}");
+        }
+    }
+
+    /// With no V3 requesters configured (`V3_MODE=off`) nothing changes:
+    /// the same logs are still "no market_id".
+    #[test]
+    fn v3_logs_without_v3_requesters_stay_missing_market_id() {
+        for name in ["binary_propose_token0", "atomic_price_1", "dispute_first"] {
+            let error = decode_signal_log(&v3_logs(name)[0], 1, &[], true).unwrap_err();
+            assert!(
+                matches!(error, DecodeError::MissingMarketId { .. }),
+                "{name}: {error}"
+            );
+        }
+    }
+
+    /// The JSON is read only for a V3 requester. The same bytes from any
+    /// other requester must not yield a market id.
+    #[test]
+    fn integration_id_is_ignored_for_other_requesters() {
+        let mut raw = v3_logs("binary_propose_token0").remove(0);
+        raw.topics[1] = topic_address(0x11);
+        let requester = decode_fixed::<20>(V3_REQUESTER, "requester").unwrap();
+        let error = decode_signal_log_with(
+            &raw,
+            1,
+            &DecodeOptions {
+                allowed_emitters: &[],
+                require_market_id: true,
+                v3_requesters: &[requester],
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(error, DecodeError::MissingMarketId { .. }));
+    }
+
+    #[test]
+    fn v3_rules_need_identifier_type_and_integration_all_three() {
+        use super::ancillary::{IDENTIFIER_YES_OR_NO, v3_binary_market_id};
+        let good = br#"{"type":1,"title":"t","description":"market_id: 5","integration_id":"7554418","res_data":[[0,"No"],[1,"Yes"]],"product_spec":"","integration":"polymarket"}"#;
+        assert_eq!(
+            v3_binary_market_id(&IDENTIFIER_YES_OR_NO, good),
+            Some(7_554_418)
+        );
+        let mut numerical = [0_u8; 32];
+        numerical[..9].copy_from_slice(b"NUMERICAL");
+        assert_eq!(v3_binary_market_id(&numerical, good), None);
+        for bad in [
+            &br#"{"type":2,"integration_id":"7554418","integration":"polymarket"}"#[..],
+            br#"{"type":1,"integration_id":"7554418","integration":"other"}"#,
+            br#"{"type":1,"integration_id":"7554418"}"#,
+            br#"{"type":1,"integration":"polymarket"}"#,
+            br#"{"type":1,"integration_id":"+7554418","integration":"polymarket"}"#,
+            br#"{"type":1,"integration_id":"0","integration":"polymarket"}"#,
+            br#"{"type":1,"integration_id":"","integration":"polymarket"}"#,
+            br#"{"type":1,"integration_id":7554418,"integration":"polymarket"}"#,
+            br#"q: title: x, market_id: 7554418"#,
+            br#"{"type":1,"integration_id":"7554418","integration":"polymarket""#,
+        ] {
+            assert_eq!(
+                v3_binary_market_id(&IDENTIFIER_YES_OR_NO, bad),
+                None,
+                "{}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn v3_condition_ids_are_told_apart_by_structure_not_by_first_byte() {
+        let id = |hex: &str| decode_fixed::<32>(hex, "condition_id").unwrap();
+        // Gamma markets 7554418 (binary) and 7363565 (incremental Neg Risk).
+        assert!(is_v3_condition_id(&id(
+            "0x01d8997255cfd33411933cd6c1c15fd672000000000000000000000000000000"
+        )));
+        assert!(is_v3_condition_id(&id(
+            "0x025ba5c3e0d5da1f38650433e0a7bd9021000b00000000000000000000000100"
+        )));
+        // Gamma market 1496120, a V2 market (keccak-derived id).
+        assert!(!is_v3_condition_id(&id(
+            "0x248bd20bcb8c083d4d5802a80130d81a0518009c9155f6124fe0f08fe7b8e496"
+        )));
+        // A hashed id that merely starts with 0x01 is still V2.
+        assert!(!is_v3_condition_id(&id(
+            "0x01a50547851bf565603ad7e866d9d2aa2c6c2ee77b2d390e581bf2e8a53b4669"
+        )));
+        // A position (token) id — outcome byte set — is not a condition id.
+        assert!(!is_v3_condition_id(&id(
+            "0x01d8997255cfd33411933cd6c1c15fd672000000000000000000000000000001"
+        )));
+    }
+
+    /// The expiration is read for every propose, V2 included. Synthetic log;
+    /// the value is data word 4 (0x6a978df2) of the real Neg Risk propose in
+    /// `neg_risk_event_binary_formula_yields_wrong_condition_id`.
+    #[test]
+    fn v2_propose_carries_its_expiration_and_route() {
+        let mut data = vec![0_u8; 6 * 32 + 32 + 32];
+        data[64..96].copy_from_slice(&abi_word(192));
+        data[128..160].copy_from_slice(&abi_word(1_788_317_170));
+        let text = b"q: x, market_id: 42";
+        data[192..224].copy_from_slice(&abi_word(text.len() as u64));
+        data[224..224 + text.len()].copy_from_slice(text);
+        let mut raw = log(TOPIC_PROPOSE_PRICE, false);
+        raw.data = format!("0x{}", hex::encode(data));
+        let event = decode_signal_log(&raw, 1, &[], true).unwrap();
+        assert_eq!(event.route(), Route::V2);
+        assert_eq!(event.request().expires_at_unix, 1_788_317_170);
+        let dispute = decode_signal_log(&log(TOPIC_DISPUTE_PRICE, true), 1, &[], true).unwrap();
+        assert_eq!(dispute.request().expires_at_unix, 0);
     }
 }

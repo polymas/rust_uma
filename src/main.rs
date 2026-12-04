@@ -97,6 +97,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             .enrichment_misses
             .store(snapshot.misses, Ordering::Relaxed);
     }
+    stats.routes.restore(
+        storage.load_route_stats().unwrap_or_default(),
+        rust_uma::wire::now_us() / 1_000_000,
+    );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (batch_tx, batch_rx) = mpsc::channel(config.live_buffer.max(1));
     let (storage_tx, storage_rx) = mpsc::channel(config.live_buffer.max(1));
@@ -194,6 +198,11 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         stats,
         forfeit,
     };
+    info!(
+        v3_mode = config.v3_mode.as_str(),
+        v3_requesters = config.v3_requesters.len(),
+        "V3 (OracleAggregator / OOReporter) handling"
+    );
     info!(address=%config.api_addr, recovered_events=initial_sequence, "rust_uma API listening");
     tokio::select! {
         result = serve(state, shutdown_rx.clone()) => result?,

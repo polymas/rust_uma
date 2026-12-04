@@ -188,7 +188,9 @@ pub fn synth_log(
     data.extend_from_slice(&off);
     data.extend_from_slice(&call.price);
     if call.kind == CallKind::Propose {
-        data.extend_from_slice(&[0u8; 64]); // expirationTimestamp、currency：pending 时未知，下游 wire 也不用
+        // expirationTimestamp、currency：pending 时未知（到期时刻 = 上链区块时间 + liveness）。
+        // 所以 mempool 推出去的提案 wire 上 `expires_at_unix` 是 0，即“未提供”。
+        data.extend_from_slice(&[0u8; 64]);
     }
     let mut len = [0u8; 32];
     len[24..].copy_from_slice(&(call.ancillary.len() as u64).to_be_bytes());
@@ -268,9 +270,22 @@ mod tests {
             let a = decode_signal_log(&synth, 1, &[], true).expect("合成日志可解码");
             let b = decode_signal_log(real, 1, &[], true).expect("真实日志可解码");
             assert_eq!(a.kind(), b.kind(), "{name}#{i} 事件类型");
+            // 到期时刻只有上链后才知道：合成日志是 0，真实提案日志有值。其余字段必须相同。
+            assert_eq!(
+                a.request().expires_at_unix,
+                0,
+                "{name}#{i} 合成日志的到期时刻"
+            );
+            assert_eq!(
+                b.request().expires_at_unix != 0,
+                b.kind() == crate::model::EventKind::Propose,
+                "{name}#{i} 真实日志的到期时刻"
+            );
+            let mut onchain = b.request().clone();
+            onchain.expires_at_unix = 0;
             assert_eq!(
                 a.request(),
-                b.request(),
+                &onchain,
                 "{name}#{i} 请求字段（requester/condition_id/ancillary/报价）"
             );
             assert_eq!(a.market_id(), b.market_id(), "{name}#{i} market_id");

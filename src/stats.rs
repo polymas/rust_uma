@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -125,6 +125,9 @@ pub struct Stats {
     pub off_list_catalog_hits: AtomicU64,
     /// The same two tallies per emitter — see `OffListEmitter`.
     pub off_list_emitters: Mutex<HashMap<[u8; 20], OffListEmitter>>,
+    /// Unique events per settlement route (V2 adapters / V3 OOReporter),
+    /// all-time and last 24 hours.
+    pub routes: RouteStats,
 }
 
 /// Emitters tracked individually in `Stats::off_list_emitters`. Anyone can
@@ -150,6 +153,150 @@ pub struct OffListEmitter {
     pub last_requester: [u8; 20],
     pub last_hit_market_id: u64,
     pub last_hit_tx: String,
+}
+
+/// Width of one `RouteStats` time bucket. The "last 24 hours" figure is the
+/// sum of the newest `ROUTE_WINDOW_BUCKETS` buckets, so it covers between
+/// 23 h 50 min and 24 h.
+pub const ROUTE_BUCKET_SECONDS: u64 = 600;
+pub const ROUTE_WINDOW_BUCKETS: u64 = 144;
+
+/// What happened to the events of one settlement route (`Route::V2` or
+/// `Route::V3`). Every unique event (first copy past the dedup ring) adds 1
+/// to `events`, 1 to `proposes` or `disputes`, and 1 to exactly one of the
+/// six fates below, so those six always sum to `events`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteCounts {
+    pub events: u64,
+    pub proposes: u64,
+    pub disputes: u64,
+    /// Sent to the batcher, i.e. broadcast to downstream.
+    pub broadcast: u64,
+    /// V3 only, `V3_MODE=shadow`: resolved and would have been broadcast.
+    pub shadowed: u64,
+    /// Not in the catalog.
+    pub misses: u64,
+    /// V3 only: a request shape this service does not map (atomic Neg Risk).
+    pub unsupported: u64,
+    /// V3 only: resolved to a market whose condition id is not a V3 id.
+    pub route_mismatch: u64,
+    /// Resolved, then held back by the forfeit blocklist.
+    pub forfeit_blocked: u64,
+}
+
+impl RouteCounts {
+    fn add(&mut self, other: &Self) {
+        self.events += other.events;
+        self.proposes += other.proposes;
+        self.disputes += other.disputes;
+        self.broadcast += other.broadcast;
+        self.shadowed += other.shadowed;
+        self.misses += other.misses;
+        self.unsupported += other.unsupported;
+        self.route_mismatch += other.route_mismatch;
+        self.forfeit_blocked += other.forfeit_blocked;
+    }
+}
+
+/// One route's all-time totals plus the 10-minute buckets behind its
+/// 24-hour figure. Buckets are keyed by `unix seconds / 600` of the moment
+/// the event was processed (not its block time: a backfill after downtime
+/// lands in the hour it was fetched).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteTally {
+    pub total: RouteCounts,
+    pub buckets: VecDeque<(u64, RouteCounts)>,
+}
+
+impl RouteTally {
+    fn record(&mut self, now_unix: u64, delta: &RouteCounts) {
+        self.total.add(delta);
+        let bucket = now_unix / ROUTE_BUCKET_SECONDS;
+        match self.buckets.back_mut() {
+            // `>=`: a clock stepped backwards keeps counting in the newest
+            // bucket instead of breaking the ascending order.
+            Some((newest, counts)) if *newest >= bucket => counts.add(delta),
+            _ => self.buckets.push_back((bucket, *delta)),
+        }
+        self.trim(bucket);
+    }
+
+    fn trim(&mut self, current_bucket: u64) {
+        while self
+            .buckets
+            .front()
+            .is_some_and(|(bucket, _)| bucket + ROUTE_WINDOW_BUCKETS <= current_bucket)
+        {
+            self.buckets.pop_front();
+        }
+    }
+
+    pub fn last_24h(&self, now_unix: u64) -> RouteCounts {
+        let current = now_unix / ROUTE_BUCKET_SECONDS;
+        let mut sum = RouteCounts::default();
+        for (bucket, counts) in &self.buckets {
+            if bucket + ROUTE_WINDOW_BUCKETS > current {
+                sum.add(counts);
+            }
+        }
+        sum
+    }
+}
+
+/// Persisted as `route_stats.json` so a deploy does not zero the totals or
+/// empty the 24-hour window (see `storage::run_storage_writer`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RouteStatsSnapshot {
+    /// When counting began (first start of a build that has these stats).
+    /// The totals cover events since then, not the service's whole history.
+    pub since_unix: u64,
+    pub v2: RouteTally,
+    pub v3: RouteTally,
+}
+
+/// Event counts per settlement route, for the console's "V2 / V3" card.
+/// One short mutex hold per unique event, no I/O — the same pattern as
+/// `source_race`.
+#[derive(Default)]
+pub struct RouteStats {
+    inner: Mutex<RouteStatsSnapshot>,
+    dirty: AtomicBool,
+}
+
+impl RouteStats {
+    pub fn restore(&self, mut snapshot: RouteStatsSnapshot, now_unix: u64) {
+        if snapshot.since_unix == 0 {
+            snapshot.since_unix = now_unix;
+        }
+        *self.inner.lock().unwrap_or_else(|error| error.into_inner()) = snapshot;
+    }
+
+    pub fn record(&self, v3: bool, now_unix: u64, delta: &RouteCounts) {
+        let mut inner = self.inner.lock().unwrap_or_else(|error| error.into_inner());
+        if v3 {
+            inner.v3.record(now_unix, delta);
+        } else {
+            inner.v2.record(now_unix, delta);
+        }
+        self.dirty.store(true, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> RouteStatsSnapshot {
+        self.inner
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
+
+    /// The snapshot to persist, if anything changed since the last call.
+    pub fn take_dirty(&self) -> Option<RouteStatsSnapshot> {
+        self.dirty
+            .swap(false, Ordering::Relaxed)
+            .then(|| self.snapshot())
+    }
 }
 
 impl Stats {
@@ -231,5 +378,71 @@ impl Stats {
                 Err(actual) => current = actual,
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn one(events: u64) -> RouteCounts {
+        RouteCounts {
+            events,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn last_24h_drops_buckets_older_than_the_window_and_keeps_the_total() {
+        let mut tally = RouteTally::default();
+        let start = 1_796_000_000;
+        tally.record(start, &one(5));
+        tally.record(start + 3600, &one(2));
+        assert_eq!(tally.last_24h(start + 3600).events, 7);
+        // 24 h after the first event its bucket is out of the window.
+        let later = start + 86_400 + ROUTE_BUCKET_SECONDS;
+        assert_eq!(tally.last_24h(later).events, 2);
+        tally.record(later, &one(1));
+        assert_eq!(tally.last_24h(later).events, 3);
+        assert_eq!(tally.total.events, 8);
+        assert!(tally.buckets.len() <= ROUTE_WINDOW_BUCKETS as usize);
+        // Nothing for two days: the window is empty, the total is not.
+        assert_eq!(tally.last_24h(later + 2 * 86_400).events, 0);
+        assert_eq!(tally.total.events, 8);
+    }
+
+    #[test]
+    fn a_clock_step_backwards_does_not_lose_or_reorder_counts() {
+        let mut tally = RouteTally::default();
+        tally.record(1_796_003_600, &one(1));
+        tally.record(1_796_000_000, &one(1));
+        assert_eq!(tally.buckets.len(), 1);
+        assert_eq!(tally.last_24h(1_796_003_600).events, 2);
+    }
+
+    #[test]
+    fn route_stats_keep_v2_and_v3_apart_and_report_dirty_once() {
+        let stats = RouteStats::default();
+        stats.restore(RouteStatsSnapshot::default(), 100);
+        assert!(stats.take_dirty().is_none());
+        stats.record(false, 1000, &one(3));
+        stats.record(true, 1000, &one(1));
+        let snapshot = stats.take_dirty().expect("changed");
+        assert_eq!(snapshot.since_unix, 100);
+        assert_eq!(snapshot.v2.total.events, 3);
+        assert_eq!(snapshot.v3.total.events, 1);
+        assert!(stats.take_dirty().is_none());
+    }
+
+    /// A file written by a build with fewer counters must still load.
+    #[test]
+    fn snapshot_with_missing_fields_deserializes_to_zeroes() {
+        let snapshot: RouteStatsSnapshot = serde_json::from_str(
+            r#"{"since_unix":7,"v2":{"total":{"events":4},"buckets":[[3,{"events":4}]]}}"#,
+        )
+        .unwrap();
+        assert_eq!(snapshot.v2.total.events, 4);
+        assert_eq!(snapshot.v2.buckets[0].1.broadcast, 0);
+        assert_eq!(snapshot.v3, RouteTally::default());
     }
 }

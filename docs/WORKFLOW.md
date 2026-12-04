@@ -38,6 +38,26 @@
   - 不要改回留空。要换名单先扫一遍链上数据（方法见知识库
     `运维/rust_uma-emitter白名单始末与遗漏评估-2026-11-19.md`）。
 
+- **V3 市场（OracleAggregator）由 `V3_MODE` 控制**，默认 `off`。调研和设计见知识库
+  `Polymarket/rust_uma 接入 V3 调研与过渡设计-2026-12-04.md`。
+  - V3 的 UMA 请求和旧市场在同一个 Managed OO 上，requester 是 UMA 的 OOReporter
+    `0x53703dd6…8218`（`V3_REQUESTERS`）。ancillary 是 JSON，没有 `market_id`；`integration_id`
+    就是 Gamma market id。
+  - `off`：不识别，计入 `foreign_requests_skipped_total`。`shadow`：解码、查目录、计数、写日志和
+    WAL，不广播。`on`：和 V2 一样广播。改 `/etc/rust-uma/rust-uma.env` 后重启生效。
+  - 三道闸，任何一道不过就不广播：requester 在 `V3_REQUESTERS`；identifier 是
+    `YES_OR_NO_QUERY` 且 JSON `type` 是 1 且 `integration` 是 `polymarket`；查到的市场是 V3 的
+    结构化 condition id（`is_v3_condition_id`）。
+  - **不要放宽第二道闸。** 原子 NegRisk（`NUMERICAL`，`type` 2）的 `integration_id` 是 Gamma 的
+    event id，数值会撞上旧 market id（`1496120` 既是 2026-11 的票房事件，也是 2026-03 的 Valorant
+    市场）。要支持它得按 event 展开，不能当 market id 查。
+  - 从 `shadow` 切到 `on` 之前看 `/healthz` 的 `route_stats.v3`（或 uma-console 的“结算版本
+    V2 / V3”卡）：近 24h `shadowed / (shadowed + misses)` 不低于 99%，`route_mismatch` 是 0；
+    再抽查日志 `v3 shadow: resolved, not broadcasting` 里的 `price_outcome` 和 Gamma 最终结果
+    一致。影子期间的事件已进去重环，切到 `on` 后不会补发。
+  - 切到 `on` 之前和下游确认：V3 授权已补齐；V3 的争议止损依赖这里推的 dispute；策略不要写死
+    2 小时窗口（看 `expires_at_unix`）。
+
 ## 1. 开发
 
 ### 1.1 热路径铁律（改代码前先对照这条）
@@ -375,6 +395,7 @@ brew install messense/macos-cross-toolchains/x86_64-unknown-linux-musl
   查漏补缺）；`decode_errors_total` 涨得快是正常的——UMA 的
   `ProposePrice`/`DisputePrice` topic 是全 Polygon 共用的，非 Polymarket 的
   UMA 请求也会先收到，解析/富化阶段自然过滤掉，这部分误差不代表故障。
+  `v3_mode` 是预期的值，`route_stats.v2.last_24h.events` 在涨；
   `emitter_allowlist_size` 应为 2（白名单生效）；`off_list_emitters` 里出现命中率高的
   合约说明 Oracle 合约迁移了（见第 0 节）。
 - 富化 miss 的事件**不会经 WSS 广播下去**（`pipeline.rs::Processor::process`

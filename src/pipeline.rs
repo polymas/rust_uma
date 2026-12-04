@@ -10,14 +10,18 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, error, info, warn};
 
 use crate::{
-    config::Config,
+    config::{Config, V3Mode},
     enrichment::Catalog,
     forfeit::ForfeitBlocklist,
     hub::{EventHub, FrameHub},
-    model::{EventKey, EventKind, EventRecord, PriceOutcome, hex_prefixed},
-    stats::Stats,
+    model::{EventKey, EventKind, EventRecord, MarketEnrichment, PriceOutcome, hex_prefixed},
+    stats::{RouteCounts, Stats},
     storage::StorageCommand,
-    uma::events::{DecodeError, RpcLog, decode_fixed, decode_signal_log},
+    uma::events::{
+        DecodeError, DecodeOptions, RpcLog,
+        common::{Route, V3Shape},
+        decode_fixed, decode_signal_log, decode_signal_log_with, is_v3_condition_id,
+    },
     wire::{WireConfig, encode_frame, encoded_event_len, now_us},
 };
 
@@ -53,6 +57,39 @@ pub struct Processor {
     /// the copies every WSS racer and each backfill deliver count once.
     /// Bounded by `OFF_LIST_RECENT`.
     off_list_recent: Mutex<RecentLogs>,
+}
+
+/// What becomes of one unique event. Exactly one applies; `RouteCounts` has
+/// a counter for each (plus `forfeit_blocked`, decided after `Deliver`).
+enum Fate {
+    /// Resolved and allowed out (subject to the forfeit blocklist).
+    Deliver(Arc<MarketEnrichment>),
+    /// V3, resolved, held back because `V3_MODE` is not `on`.
+    Shadow(Arc<MarketEnrichment>),
+    Miss,
+    Unsupported,
+    RouteMismatch,
+}
+
+impl Fate {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Deliver(_) => "deliver",
+            Self::Shadow(_) => "shadow",
+            Self::Miss => "miss",
+            Self::Unsupported => "unsupported",
+            Self::RouteMismatch => "route_mismatch",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum FateKind {
+    Deliver,
+    Shadow,
+    Miss,
+    Unsupported,
+    RouteMismatch,
 }
 
 /// `(transaction hash, log index)` as the RPC sent them.
@@ -172,11 +209,14 @@ impl Processor {
         self.stats
             .last_upstream_received_at_us
             .store(received_at_us, Ordering::Relaxed);
-        let decoded = match decode_signal_log(
+        let decoded = match decode_signal_log_with(
             &raw,
             received_at_us,
-            &self.config.contract_address_bytes,
-            self.config.require_market_id,
+            &DecodeOptions {
+                allowed_emitters: &self.config.contract_address_bytes,
+                require_market_id: self.config.require_market_id,
+                v3_requesters: self.config.active_v3_requesters(),
+            },
         ) {
             Ok(event) => event,
             Err(DecodeError::MissingMarketId { requester }) => {
@@ -230,47 +270,67 @@ impl Processor {
         // standard binary UmaCtfAdapter markets and is the fallback for the
         // rare event whose ancillary data omits market_id.
         let market_id = decoded.request().ancillary.market_id;
-        let enrichment = self
-            .catalog
-            .resolve(market_id, &decoded.request().condition_id);
-        self.record_recent_enrichment(enrichment.is_some());
-        if enrichment.is_some() {
-            Stats::increment(&self.stats.enrichment_hits);
-            if market_id.is_some() {
-                Stats::increment(&self.stats.enrichment_hits_via_market_id);
+        let route = decoded.route();
+        let is_v3 = matches!(route, Route::V3(_));
+        let found = match route {
+            Route::V2 => self
+                .catalog
+                .resolve(market_id, &decoded.request().condition_id),
+            // V3 resolves by `integration_id` only. The derived condition_id
+            // is the V2 adapter formula and means nothing for this requester.
+            Route::V3(V3Shape::Binary) => {
+                market_id.and_then(|id| self.catalog.get_by_market_id(id))
             }
-        } else {
-            Stats::increment(&self.stats.enrichment_misses);
-            // At `warn!` (not `debug!`) deliberately: this is the only record
-            // of the event — an enrichment miss is no longer broadcast (see
-            // below, `batch_tx.send` is skipped for it), so this line and the
-            // stats counters above are the entire "local record" of it. Must
-            // be visible in production logs at the default log level, not
-            // only when someone happens to be running with RUST_LOG=debug.
-            // Carries enough to investigate without a follow-up query:
-            // market_id (or its absence — a different root cause than
-            // "market_id present but uncached"), the derived condition_id
-            // (what a standard-adapter lookup would have used), requester
-            // (which Adapter this is — helps spot Neg Risk/unknown adapter
-            // patterns), and the tx/block to cross-reference on-chain.
-            warn!(
-                tx = %raw.transaction_hash,
-                block = decoded.chain().block_number,
-                kind = ?decoded.kind(),
-                market_id = ?market_id,
-                derived_condition_id = %hex_prefixed(&decoded.request().condition_id),
-                requester = %hex_prefixed(&decoded.request().requester),
-                source,
-                "enrichment miss: not broadcasting, logged locally only"
-            );
+            Route::V3(V3Shape::Unsupported) => None,
+        };
+        // The market a request resolves to must belong to the same stack as
+        // its requester: a V3 request to a structured V3 condition id, a V2
+        // request to a hashed one. Anything else is an id collision between
+        // two numbering spaces (what broadcast two wrong signals on
+        // 2026-11-17).
+        let mismatch = found
+            .as_ref()
+            .is_some_and(|market| is_v3_condition_id(&market.condition_id) != is_v3);
+        let fate = match (route, found, mismatch) {
+            (Route::V3(V3Shape::Unsupported), _, _) => Fate::Unsupported,
+            (Route::V3(_), Some(_), true) => Fate::RouteMismatch,
+            (Route::V3(_), Some(market), false) => match self.config.v3_mode {
+                V3Mode::On => Fate::Deliver(market),
+                V3Mode::Shadow | V3Mode::Off => Fate::Shadow(market),
+            },
+            // V2 is production traffic and this check is new: a mismatch
+            // here is only reported, the event still goes out as before.
+            (Route::V2, Some(market), mismatch) => {
+                if mismatch {
+                    warn!(
+                        tx = %raw.transaction_hash,
+                        market_id = ?market_id,
+                        condition_id = %hex_prefixed(&market.condition_id),
+                        requester = %hex_prefixed(&decoded.request().requester),
+                        "V2 request resolves to a V3 condition id: broadcasting unchanged, check the id spaces"
+                    );
+                }
+                Fate::Deliver(market)
+            }
+            (_, None, _) => Fate::Miss,
+        };
+        // V3 stays out of the all-time and recent enrichment figures (and so
+        // out of the console's miss-rate alerts) until it is live traffic.
+        let counts_as_enrichment = !is_v3 || self.config.v3_mode == V3Mode::On;
+        match &fate {
+            Fate::Deliver(_) if counts_as_enrichment => {
+                self.record_recent_enrichment(true);
+                Stats::increment(&self.stats.enrichment_hits);
+                if market_id.is_some() {
+                    Stats::increment(&self.stats.enrichment_hits_via_market_id);
+                }
+            }
+            Fate::Miss if counts_as_enrichment => {
+                self.record_recent_enrichment(false);
+                Stats::increment(&self.stats.enrichment_misses);
+            }
+            _ => {}
         }
-        debug!(
-            source,
-            tx = %raw.transaction_hash,
-            market_id = ?market_id,
-            enriched = enrichment.is_some(),
-            "event accepted"
-        );
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let block_number = decoded.chain().block_number;
         // A DisputePrice's price is the value under dispute, not a fresh
@@ -282,7 +342,86 @@ impl Processor {
             }
             EventKind::Dispute => PriceOutcome::Unspecified,
         };
-        let enriched = enrichment.is_some();
+        match &fate {
+            Fate::Deliver(_) => {}
+            Fate::Miss => {
+                // At `warn!` (not `debug!`) deliberately: this is the only record
+                // of the event — an enrichment miss is no longer broadcast (see
+                // below, `batch_tx.send` is skipped for it), so this line and the
+                // stats counters above are the entire "local record" of it. Must
+                // be visible in production logs at the default log level, not
+                // only when someone happens to be running with RUST_LOG=debug.
+                // Carries enough to investigate without a follow-up query:
+                // market_id (or its absence — a different root cause than
+                // "market_id present but uncached"), the derived condition_id
+                // (what a standard-adapter lookup would have used), requester
+                // (which Adapter this is — helps spot Neg Risk/unknown adapter
+                // patterns), and the tx/block to cross-reference on-chain.
+                warn!(
+                    tx = %raw.transaction_hash,
+                    block = block_number,
+                    kind = ?decoded.kind(),
+                    market_id = ?market_id,
+                    derived_condition_id = %hex_prefixed(&decoded.request().condition_id),
+                    requester = %hex_prefixed(&decoded.request().requester),
+                    route = if is_v3 { "v3" } else { "v2" },
+                    source,
+                    "enrichment miss: not broadcasting, logged locally only"
+                );
+            }
+            Fate::Shadow(market) => {
+                // The whole point of shadow mode: this line is what gets
+                // checked against Gamma's final results before going live.
+                info!(
+                    tx = %raw.transaction_hash,
+                    log_index = decoded.chain().log_index,
+                    block = block_number,
+                    kind = ?decoded.kind(),
+                    market_id = market.market_id,
+                    condition_id = %hex_prefixed(&market.condition_id),
+                    price_outcome = ?price_outcome,
+                    neg_risk = market.neg_risk,
+                    expires_at_unix = decoded.request().expires_at_unix,
+                    "v3 shadow: resolved, not broadcasting"
+                );
+            }
+            Fate::Unsupported => {
+                info!(
+                    tx = %raw.transaction_hash,
+                    log_index = decoded.chain().log_index,
+                    block = block_number,
+                    kind = ?decoded.kind(),
+                    "v3 request with an unsupported shape (atomic Neg Risk?): not broadcasting"
+                );
+            }
+            Fate::RouteMismatch => {
+                warn!(
+                    tx = %raw.transaction_hash,
+                    block = block_number,
+                    market_id = ?market_id,
+                    "v3 request resolves to a market that is not V3 (id collision): not broadcasting"
+                );
+            }
+        }
+        debug!(
+            source,
+            tx = %raw.transaction_hash,
+            market_id = ?market_id,
+            fate = fate.as_str(),
+            "event accepted"
+        );
+        let kind = decoded.kind();
+        // Only an event that may be broadcast keeps its enrichment. Every
+        // other fate is stored the way a miss is, so the journal, the resume
+        // cursor computed from it at startup (`main.rs`) and any replay all
+        // agree it was never sent.
+        let (enrichment, fate) = match fate {
+            Fate::Deliver(market) => (Some(market), FateKind::Deliver),
+            Fate::Shadow(_) => (None, FateKind::Shadow),
+            Fate::Miss => (None, FateKind::Miss),
+            Fate::Unsupported => (None, FateKind::Unsupported),
+            Fate::RouteMismatch => (None, FateKind::RouteMismatch),
+        };
         let record = Arc::new(EventRecord {
             sequence,
             event: decoded,
@@ -305,11 +444,26 @@ impl Processor {
         {
             Stats::increment(&self.stats.storage_queue_dropped);
         }
-        // An enrichment miss has no token_ids to act on — nothing downstream
-        // can do with it, so it stops here: dedup ring + WAL + the `warn!`
-        // above are its only record, never `batch_tx`/WSS. See the doc
-        // comment above the miss branch.
-        if !enriched {
+        let mut counts = RouteCounts {
+            events: 1,
+            proposes: (kind == EventKind::Propose) as u64,
+            disputes: (kind == EventKind::Dispute) as u64,
+            ..Default::default()
+        };
+        // An event that is not delivered has no token_ids to act on (or must
+        // not be acted on) — it stops here: dedup ring + WAL + the log line
+        // above are its only record, never `batch_tx`/WSS.
+        match fate {
+            FateKind::Deliver => {}
+            FateKind::Shadow => counts.shadowed = 1,
+            FateKind::Miss => counts.misses = 1,
+            FateKind::Unsupported => counts.unsupported = 1,
+            FateKind::RouteMismatch => counts.route_mismatch = 1,
+        }
+        if fate != FateKind::Deliver {
+            self.stats
+                .routes
+                .record(is_v3, received_at_us / 1_000_000, &counts);
             return;
         }
         // 电竞弃权排除名单：这场比赛有局被判弃权，结果可能因争议反转，不广播。
@@ -322,8 +476,16 @@ impl Processor {
                 pandascore_match_id = match_id,
                 "forfeit blocklist hit: not broadcasting"
             );
+            counts.forfeit_blocked = 1;
+            self.stats
+                .routes
+                .record(is_v3, received_at_us / 1_000_000, &counts);
             return;
         }
+        counts.broadcast = 1;
+        self.stats
+            .routes
+            .record(is_v3, received_at_us / 1_000_000, &counts);
         if self.batch_tx.send(record).await.is_err() {
             error!("batch pipeline stopped");
         }
@@ -763,5 +925,313 @@ mod tests {
         assert_eq!(race["wss[0]"].won, 1);
         assert_eq!(race["wss[1]"].received, 1);
         assert_eq!(race["wss[1]"].won, 0);
+    }
+
+    // ---- Polymarket V3, on the real logs of `uma/events/testdata/v3_requests.json` ----
+
+    use crate::uma::events::tests::{V3_REQUESTER, v3_logs};
+
+    /// A V3 market as Gamma lists it: token ids are the condition id with
+    /// the outcome index in the last byte.
+    fn v3_market(market_id: u64, condition_id: &str, neg_risk: bool) -> MarketEnrichment {
+        let condition_id = decode_fixed::<32>(condition_id, "condition_id").unwrap();
+        let mut no = condition_id;
+        no[31] = 1;
+        MarketEnrichment {
+            market_id,
+            condition_id,
+            token_ids: vec![condition_id, no],
+            tag_ids: vec![],
+            category: Category::Unspecified,
+            bet_type: BetType::Unspecified,
+            neg_risk,
+        }
+    }
+
+    /// Gamma markets 7554418 (binary), 7363565 (incremental Neg Risk),
+    /// 7545901 (tie), 7492178 (disputed), plus 1496120: a 2026-03 V2 market
+    /// whose id equals the `integration_id` of the atomic fixture.
+    fn v3_catalog() -> Catalog {
+        let mut old_v2 = colliding_market();
+        old_v2.market_id = 1_496_120;
+        old_v2.condition_id = decode_fixed::<32>(
+            "0x248bd20bcb8c083d4d5802a80130d81a0518009c9155f6124fe0f08fe7b8e496",
+            "condition_id",
+        )
+        .unwrap();
+        Catalog::new(vec![
+            v3_market(
+                7_554_418,
+                "0x01d8997255cfd33411933cd6c1c15fd672000000000000000000000000000000",
+                false,
+            ),
+            v3_market(
+                7_363_565,
+                "0x025ba5c3e0d5da1f38650433e0a7bd9021000b00000000000000000000000100",
+                true,
+            ),
+            v3_market(
+                7_545_901,
+                "0x019f215f3cf8f0831a27fe4b82613114fe000000000000000000000000000000",
+                false,
+            ),
+            v3_market(
+                7_492_178,
+                "0x01830bef19aa396d49ea8fbc5b042846a5000000000000000000000000000000",
+                false,
+            ),
+            old_v2,
+        ])
+    }
+
+    fn v3_processor(
+        mode: V3Mode,
+        catalog: Catalog,
+    ) -> (
+        Processor,
+        mpsc::Receiver<Arc<EventRecord>>,
+        mpsc::Receiver<StorageCommand>,
+    ) {
+        let mut config = test_config();
+        config.require_market_id = true;
+        config.v3_mode = mode;
+        config.v3_requesters = vec![decode_fixed::<20>(V3_REQUESTER, "requester").unwrap()];
+        let (batch_tx, batch_rx) = mpsc::channel(64);
+        let (storage_tx, storage_rx) = mpsc::channel(64);
+        let processor = Processor::new(
+            Arc::new(config),
+            Arc::new(catalog),
+            Arc::new(EventHub::new(64)),
+            batch_tx,
+            storage_tx,
+            Arc::new(Stats::default()),
+            Arc::new(ForfeitBlocklist::disabled()),
+            0,
+        );
+        (processor, batch_rx, storage_rx)
+    }
+
+    /// Unix seconds, so the stats land in a real 10-minute bucket.
+    const T: u64 = 1_796_400_000;
+
+    async fn feed(processor: &Processor, names: &[&str]) {
+        for name in names {
+            for raw in v3_logs(name) {
+                processor.process(raw, T * 1_000_000, "test").await;
+            }
+        }
+    }
+
+    const ALL_V3: [&str; 7] = [
+        "binary_propose_token0",
+        "neg_risk_incremental_propose",
+        "tie_propose",
+        "dispute_first",
+        "dispute_second",
+        "atomic_price_1",
+        "atomic_price_5",
+    ];
+
+    #[tokio::test]
+    async fn v3_shadow_resolves_and_counts_but_never_broadcasts() {
+        let (processor, mut batch_rx, mut storage_rx) = v3_processor(V3Mode::Shadow, v3_catalog());
+        feed(&processor, &ALL_V3).await;
+        // A second delivery of everything (another racer, a backfill).
+        feed(&processor, &ALL_V3).await;
+
+        assert!(batch_rx.try_recv().is_err(), "shadow must not broadcast");
+
+        let v3 = processor.stats.routes.snapshot().v3;
+        // 11 + 1 + 1 proposes, 2 disputes, 2 atomic proposes — each once.
+        assert_eq!(v3.total.events, 17);
+        assert_eq!(v3.total.proposes, 15);
+        assert_eq!(v3.total.disputes, 2);
+        // In the catalog: 7554418, 7363565, 7545901 and both disputes.
+        assert_eq!(v3.total.shadowed, 5);
+        // The other 10 of the 11-propose batch are not in this catalog.
+        assert_eq!(v3.total.misses, 10);
+        assert_eq!(v3.total.unsupported, 2);
+        assert_eq!(v3.total.broadcast, 0);
+        assert_eq!(v3.total.route_mismatch, 0);
+        assert_eq!(v3.last_24h(T), v3.total);
+        assert_eq!(processor.stats.routes.snapshot().v2.total.events, 0);
+
+        // Journaled the way a miss is — nothing that reads the WAL back
+        // (resume cursor, replay) can mistake a shadowed event for a sent one.
+        let mut journaled = 0;
+        while let Ok(StorageCommand::Event(record)) = storage_rx.try_recv() {
+            journaled += 1;
+            assert!(record.enrichment.is_none());
+            assert_eq!(
+                record.to_proto().enrichment_status,
+                crate::wire::pb::EnrichmentStatus::Miss as i32
+            );
+        }
+        assert_eq!(journaled, 17);
+
+        // Shadow traffic stays out of the figures the miss-rate alert reads,
+        // and is no longer "foreign".
+        let stats = &processor.stats;
+        assert_eq!(stats.enrichment_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.enrichment_misses.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.enrichment_recent_total.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.foreign_requests_skipped.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.decode_errors.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.duplicates.load(Ordering::Relaxed), 17);
+    }
+
+    #[tokio::test]
+    async fn v3_on_broadcasts_gamma_ids_tokens_outcome_and_expiration() {
+        let (processor, mut batch_rx, _storage_rx) = v3_processor(V3Mode::On, v3_catalog());
+        feed(&processor, &ALL_V3).await;
+
+        let mut sent = Vec::new();
+        while let Ok(record) = batch_rx.try_recv() {
+            sent.push(record.to_proto());
+        }
+        let by_market = |id: u64, kind: EventKind| {
+            sent.iter()
+                .find(|event| event.market_id == id && event.event_type == kind.to_proto())
+                .unwrap_or_else(|| panic!("market {id} {kind:?} not broadcast"))
+        };
+        use crate::wire::pb::PriceOutcome as Pb;
+        assert_eq!(sent.len(), 5);
+
+        // Gamma 7554418 "Map 2 Total Rounds: Over/Under 21.5": proposed 1e18,
+        // resolved to outcomes[0] ("Over") = clobTokenIds[0].
+        let binary = by_market(7_554_418, EventKind::Propose);
+        assert_eq!(
+            hex::encode(&binary.condition_id),
+            "01d8997255cfd33411933cd6c1c15fd672000000000000000000000000000000"
+        );
+        assert_eq!(binary.token_ids.len(), 2);
+        assert_eq!(binary.token_ids[0][31], 0);
+        assert_eq!(binary.token_ids[1][31], 1);
+        assert_eq!(binary.price_outcome, Pb::Token0 as i32);
+        assert_eq!(binary.expires_at_unix, 1_796_355_970);
+        assert!(!binary.neg_risk);
+
+        let neg_risk = by_market(7_363_565, EventKind::Propose);
+        assert_eq!(neg_risk.price_outcome, Pb::Token1 as i32);
+        assert!(neg_risk.neg_risk);
+        assert_eq!(neg_risk.expires_at_unix, 1_795_907_847);
+
+        assert_eq!(
+            by_market(7_545_901, EventKind::Propose).price_outcome,
+            Pb::Tie as i32
+        );
+
+        // Both disputes of 7492178 go out, with no outcome and no expiration.
+        let disputes: Vec<_> = sent
+            .iter()
+            .filter(|event| event.event_type == EventKind::Dispute.to_proto())
+            .collect();
+        assert_eq!(disputes.len(), 2);
+        for dispute in disputes {
+            assert_eq!(dispute.market_id, 7_492_178);
+            assert_eq!(dispute.price_outcome, Pb::Unspecified as i32);
+            assert_eq!(dispute.expires_at_unix, 0);
+        }
+
+        let v3 = processor.stats.routes.snapshot().v3.total;
+        assert_eq!((v3.events, v3.broadcast, v3.shadowed), (17, 5, 0));
+        assert_eq!((v3.misses, v3.unsupported), (10, 2));
+        // Live V3 traffic counts in the global enrichment figures.
+        let stats = &processor.stats;
+        assert_eq!(stats.enrichment_hits.load(Ordering::Relaxed), 5);
+        assert_eq!(stats.enrichment_misses.load(Ordering::Relaxed), 10);
+    }
+
+    /// The trap this guards: atomic Neg Risk proposes carry
+    /// `integration_id` 1496120 — a Gamma event id — with price 1e18. Market
+    /// 1496120 exists too (an old Valorant market, in the catalog here).
+    /// Read naively this is "token 0 of that market wins".
+    #[tokio::test]
+    async fn v3_atomic_neg_risk_never_resolves_to_the_colliding_old_market() {
+        for mode in [V3Mode::Shadow, V3Mode::On] {
+            let (processor, mut batch_rx, mut storage_rx) = v3_processor(mode, v3_catalog());
+            assert!(processor.catalog.get_by_market_id(1_496_120).is_some());
+            feed(&processor, &["atomic_price_1", "atomic_price_5"]).await;
+
+            assert!(batch_rx.try_recv().is_err());
+            let v3 = processor.stats.routes.snapshot().v3.total;
+            assert_eq!((v3.events, v3.unsupported), (2, 2));
+            assert_eq!((v3.shadowed, v3.broadcast, v3.route_mismatch), (0, 0, 0));
+            while let Ok(StorageCommand::Event(record)) = storage_rx.try_recv() {
+                assert_eq!(record.event.market_id(), 0);
+                assert!(record.enrichment.is_none());
+            }
+        }
+    }
+
+    /// Second line of defence, should the shape check ever let one through:
+    /// a V3 request whose id resolves to a market with a hashed (V2)
+    /// condition id is not broadcast.
+    #[tokio::test]
+    async fn v3_request_resolving_to_a_v2_market_is_a_route_mismatch() {
+        let mut wrong = colliding_market();
+        wrong.market_id = 7_554_418;
+        let (processor, mut batch_rx, _storage_rx) =
+            v3_processor(V3Mode::On, Catalog::new(vec![wrong]));
+        let raw = v3_logs("binary_propose_token0").remove(0);
+        processor.process(raw, T * 1_000_000, "test").await;
+
+        assert!(batch_rx.try_recv().is_err());
+        let v3 = processor.stats.routes.snapshot().v3.total;
+        assert_eq!((v3.events, v3.route_mismatch, v3.broadcast), (1, 1, 0));
+        assert_eq!(processor.stats.enrichment_hits.load(Ordering::Relaxed), 0);
+    }
+
+    /// `V3_MODE=off` is the behaviour before this change, bit for bit:
+    /// counted as foreign, nothing stored, no route stats.
+    #[tokio::test]
+    async fn v3_off_keeps_skipping_the_requester_as_foreign() {
+        let (processor, mut batch_rx, mut storage_rx) = v3_processor(V3Mode::Off, v3_catalog());
+        feed(&processor, &ALL_V3).await;
+
+        assert!(batch_rx.try_recv().is_err());
+        assert!(storage_rx.try_recv().is_err());
+        let stats = &processor.stats;
+        assert_eq!(stats.foreign_requests_skipped.load(Ordering::Relaxed), 17);
+        assert_eq!(stats.routes.snapshot().v3.total.events, 0);
+    }
+
+    /// V2 traffic is untouched by any V3 mode and is counted on its own row.
+    #[tokio::test]
+    async fn v2_events_are_broadcast_and_counted_as_v2_in_every_mode() {
+        for mode in [V3Mode::Off, V3Mode::Shadow, V3Mode::On] {
+            let market = MarketEnrichment {
+                market_id: 42,
+                condition_id: [9; 32],
+                token_ids: vec![[1; 32], [2; 32]],
+                tag_ids: vec![],
+                category: Category::Unspecified,
+                bet_type: BetType::Unspecified,
+                neg_risk: false,
+            };
+            let (processor, mut batch_rx, _storage_rx) =
+                v3_processor(mode, Catalog::new(vec![market]));
+            processor
+                .process(propose_log(), T * 1_000_000, "test")
+                .await;
+            // A V2 request the catalog does not know.
+            let mut unknown = propose_log();
+            unknown.log_index = "0x9".into();
+            unknown.data = unknown.data.replace(
+                &hex::encode(b"market_id: 42"),
+                &hex::encode(b"market_id: 43"),
+            );
+            processor.process(unknown, T * 1_000_000, "test").await;
+
+            assert!(batch_rx.try_recv().is_ok());
+            assert!(batch_rx.try_recv().is_err());
+            let routes = processor.stats.routes.snapshot();
+            assert_eq!(routes.v2.total.events, 2);
+            assert_eq!(routes.v2.total.broadcast, 1);
+            assert_eq!(routes.v2.total.misses, 1);
+            assert_eq!(routes.v3.total.events, 0);
+            assert_eq!(processor.stats.enrichment_hits.load(Ordering::Relaxed), 1);
+            assert_eq!(processor.stats.enrichment_misses.load(Ordering::Relaxed), 1);
+        }
     }
 }
