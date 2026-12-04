@@ -17,7 +17,7 @@
 
 <!-- 新条目加在这行下面 -->
 
-## v0.15.1（2026-12-04）
+## v0.15.1（2026-12-04，d2191af）
 - **mempool-uma 能解析 V3 提案**（`src/mempool/calldata.rs`）：V3（requester 是 OOReporter）的提案人
   全部经代理合约 `0x632da7ec…dd13` 提交，calldata 里没有 OO 的选择器，以前整笔跳过。现在认
   `0xb762b23c`（单个）、`0xd48c1d88`（一批）和外层 `0x437b9116(bytes[])`，合成日志的 `address`
