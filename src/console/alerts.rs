@@ -55,6 +55,13 @@ pub struct AlertRules {
     /// 真的 Polymarket 合约命中率接近 100%；别的平台靠编号碰撞，约 2%。
     pub off_list_hits_per_1h: u64,
     pub off_list_hit_min_pct: u64,
+    /// V3 市场（`route_stats.v3`）。未命中：近 1h 达到 `v3_misses_per_1h` 条且目录命中率低于
+    /// `v3_hit_min_pct` 才告警（2026-12 实测 7 天命中率 99.94%）。路由不匹配正常是 0，
+    /// 出现一条就告警。不支持的形状（原子 NegRisk）7 天只有 2 条，突增说明出了新形状。
+    pub v3_misses_per_1h: u64,
+    pub v3_hit_min_pct: u64,
+    pub v3_route_mismatch_per_1h: u64,
+    pub v3_unsupported_per_1h: u64,
     pub min_serving_nodes: u64,
     pub edge_stale_s: u64,
     pub edge_upstream_down_s: u64,
@@ -91,6 +98,10 @@ impl Default for AlertRules {
             catalog_min_markets: 200_000,
             off_list_hits_per_1h: 5,
             off_list_hit_min_pct: 50,
+            v3_misses_per_1h: 5,
+            v3_hit_min_pct: 95,
+            v3_route_mismatch_per_1h: 1,
+            v3_unsupported_per_1h: 10,
             min_serving_nodes: 1,
             edge_stale_s: 30,
             edge_upstream_down_s: 60,
@@ -375,6 +386,9 @@ impl Engine {
                 "storage_dropped",
                 "catalog_small",
                 "off_list_emitter",
+                "v3_misses",
+                "v3_route_mismatch",
+                "v3_unsupported",
             ]);
             if data.get("rpc_connected").and_then(Value::as_bool) == Some(false) {
                 push(
@@ -598,6 +612,67 @@ impl Engine {
                         emitter,
                         format!(
                             "近 1h {events} 条事件里 {hits} 条能命中目录。核对后把该合约加进 tinyuma 的 UMA_CONTRACT_ADDRESSES 并重启，再用 START_BLOCK 补拉"
+                        ),
+                        0,
+                    );
+                }
+            }
+            // V3 市场：未命中、路由不匹配、不支持的形状都不广播，不告警就是静默漏事件。
+            if let Some(v3) = data.pointer("/route_stats/v3/total") {
+                let mut hour = |field: &str| {
+                    self.counter(format!("up:v3:{field}"), num(v3, field), now, HOUR_MS)
+                };
+                let misses = hour("misses");
+                let hits = [hour("broadcast"), hour("shadowed"), hour("forfeit_blocked")]
+                    .into_iter()
+                    .flatten()
+                    .sum::<u64>();
+                let mismatch = hour("route_mismatch");
+                let unsupported = hour("unsupported");
+                if let Some(misses) = misses
+                    && misses >= r.v3_misses_per_1h
+                    && hits * 100 < (hits + misses) * r.v3_hit_min_pct
+                {
+                    push(
+                        &mut out,
+                        "v3_misses",
+                        "V3 市场的事件查不到目录（没有广播）",
+                        Severity::Critical,
+                        "",
+                        format!(
+                            "近 1h 未命中 {misses} 条、命中 {hits} 条（命中率阈值 {}%）。看 journal 里 route=v3 的 enrichment miss，核对 Gamma 是否还能按 integration_id 查到市场",
+                            r.v3_hit_min_pct
+                        ),
+                        0,
+                    );
+                }
+                if let Some(n) = mismatch
+                    && n >= r.v3_route_mismatch_per_1h
+                {
+                    push(
+                        &mut out,
+                        "v3_route_mismatch",
+                        "V3 请求查到的市场不是 V3（编号碰撞，没有广播）",
+                        Severity::Critical,
+                        "",
+                        format!(
+                            "近 1h {n} 条。integration_id 可能不再是 Gamma market id，看 journal 里的 id collision"
+                        ),
+                        0,
+                    );
+                }
+                if let Some(n) = unsupported
+                    && n >= r.v3_unsupported_per_1h
+                {
+                    push(
+                        &mut out,
+                        "v3_unsupported",
+                        "V3 出现大量不支持的请求形状（没有广播）",
+                        Severity::Warning,
+                        "",
+                        format!(
+                            "近 1h {n} 条（阈值 {}）。看 journal 里的 unsupported shape，确认是不是原子 NegRisk 变多或出了新的 type",
+                            r.v3_unsupported_per_1h
                         ),
                         0,
                     );
@@ -1229,6 +1304,59 @@ mod tests {
         assert!(n.text.contains("名单外合约"), "{}", n.text);
         assert!(n.text.contains(migrated), "{}", n.text);
         assert!(!n.text.contains(foreign), "{}", n.text);
+    }
+
+    #[test]
+    fn v3_rules_fire_on_misses_mismatch_and_unsupported() {
+        let sample = |at: u64, broadcast: u64, misses: u64, mismatch: u64, unsupported: u64| {
+            let mut data = healthy(at);
+            data["route_stats"] = json!({"v3": {"total": {
+                "events": broadcast + misses + mismatch + unsupported,
+                "broadcast": broadcast, "shadowed": 0, "forfeit_blocked": 0,
+                "misses": misses, "route_mismatch": mismatch, "unsupported": unsupported,
+            }}});
+            inputs(data, vec![node("a", Status::Serving, 0, at)], at)
+        };
+        // 正常：大量广播，零星未命中（99% 以上命中），原子 NegRisk 偶尔一条。
+        let mut engine = Engine::new(AlertRules::default());
+        engine.observe(T0, &sample(T0, 1000, 0, 0, 0));
+        let t = T0 + 30 * MINUTE_MS;
+        engine.observe(t, &sample(t, 2000, 6, 0, 2));
+        assert!(
+            engine.pending_message(t, None).is_none(),
+            "6/1006 未命中在阈值内"
+        );
+
+        // 目录查不到：这一小时命中率掉到 50%。
+        let t = t + MINUTE_MS;
+        engine.observe(t, &sample(t, 2010, 1016, 0, 2));
+        let n = engine.pending_message(t, None).expect("misses fire");
+        assert!(n.text.contains("查不到目录"), "{}", n.text);
+        assert!(!n.text.contains("编号碰撞"), "{}", n.text);
+
+        // 路由不匹配一条就告警；不支持的形状要到阈值。
+        let mut engine = Engine::new(AlertRules::default());
+        engine.observe(T0, &sample(T0, 1000, 0, 0, 0));
+        let t = T0 + MINUTE_MS;
+        engine.observe(t, &sample(t, 1010, 0, 1, 9));
+        let n = engine.pending_message(t, None).expect("mismatch fires");
+        assert!(n.text.contains("编号碰撞"), "{}", n.text);
+        assert!(!n.text.contains("不支持的请求形状"), "{}", n.text);
+        engine.mark_sent(&n, t);
+        let t = t + MINUTE_MS;
+        engine.observe(t, &sample(t, 1020, 0, 1, 10));
+        let n = engine.pending_message(t, None).expect("unsupported fires");
+        assert!(n.text.contains("不支持的请求形状"), "{}", n.text);
+    }
+
+    /// 老版本 tinyuma 没有 `route_stats`：三条 V3 规则都不触发，也不报错。
+    #[test]
+    fn v3_rules_are_silent_without_route_stats() {
+        let mut engine = Engine::new(AlertRules::default());
+        engine.observe(T0, &quiet(T0));
+        let t = T0 + MINUTE_MS;
+        engine.observe(t, &quiet(t));
+        assert!(engine.pending_message(t, None).is_none());
     }
 
     #[test]

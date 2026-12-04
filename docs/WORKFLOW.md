@@ -55,6 +55,8 @@
     V2 / V3”卡）：近 24h `shadowed / (shadowed + misses)` 不低于 99%，`route_mismatch` 是 0；
     再抽查日志 `v3 shadow: resolved, not broadcasting` 里的 `price_outcome` 和 Gamma 最终结果
     一致。影子期间的事件已进去重环，切到 `on` 后不会补发。
+  - uma-console 有三条 V3 告警（`v3_misses`、`v3_route_mismatch`、`v3_unsupported`），数据来自
+    `route_stats.v3.total` 近 1 小时的增量，阈值在 console 的 `alerts.json`。
   - 切到 `on` 之前和下游确认：V3 授权已补齐；V3 的争议止损依赖这里推的 dispute；策略不要写死
     2 小时窗口（看 `expires_at_unix`）。
 

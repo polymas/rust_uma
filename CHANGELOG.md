@@ -17,6 +17,15 @@
 
 <!-- 新条目加在这行下面 -->
 
+## v0.15.2（2026-12-04）
+- **uma-console 增加三条 V3 告警**（`src/console/alerts.rs`）：V3 已经在广播，以前没有任何告警覆盖。
+  数据来自主服务的 `route_stats.v3.total`，都按近 1 小时的增量算：
+  - `v3_misses`（严重）：未命中 ≥5 条，且目录命中率低于 95%。
+  - `v3_route_mismatch`（严重）：出现 1 条就告警（正常是 0）。
+  - `v3_unsupported`（警告）：不支持的请求形状 ≥10 条（基线是 7 天 2 条）。
+  阈值字段 `v3_misses_per_1h`、`v3_hit_min_pct`、`v3_route_mismatch_per_1h`、`v3_unsupported_per_1h`，
+  和其他阈值一样在 `alerts.json` 里改。主服务没有 `route_stats` 时三条规则不触发。只改 console。
+
 ## v0.15.1（2026-12-04，d2191af）
 - **mempool-uma 能解析 V3 提案**（`src/mempool/calldata.rs`）：V3（requester 是 OOReporter）的提案人
   全部经代理合约 `0x632da7ec…dd13` 提交，calldata 里没有 OO 的选择器，以前整笔跳过。现在认
