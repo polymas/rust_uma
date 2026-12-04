@@ -76,6 +76,9 @@ var watchTo = map[common.Address]string{
 	// 2026-09-28 P2P 第一轮漏掉的两个（选择器 0x4d02e41e）
 	common.HexToAddress("0x7327662f04b14a4777baaae295f364deb16b966f"): "wrapper_7327",
 	common.HexToAddress("0x880aaf7dd905d4984ca5b1ee2b44a46e03587cb3"): "wrapper_880a",
+	// 2026-12-04：Polymarket V3（OOReporter）的提案人全部经这个代理合约提交（选择器
+	// 0x437b9116 / 0xd48c1d88），calldata 里没有 OO 的选择器，只能按目标地址认。
+	common.HexToAddress("0x632da7ecad445c090dafe1b03c24c113bd0edd13"): "wrapper_632d",
 }
 
 var selectors = map[string][]byte{

@@ -17,6 +17,21 @@
 
 <!-- 新条目加在这行下面 -->
 
+## v0.15.1（2026-12-04）
+- **mempool-uma 能解析 V3 提案**（`src/mempool/calldata.rs`）：V3（requester 是 OOReporter）的提案人
+  全部经代理合约 `0x632da7ec…dd13` 提交，calldata 里没有 OO 的选择器，以前整笔跳过。现在认
+  `0xb762b23c`（单个）、`0xd48c1d88`（一批）和外层 `0x437b9116(bytes[])`，合成日志的 `address`
+  用 calldata 里写明的预言机地址。任何一项解析不了就整笔放弃，不推半批。只影响 mempool-uma，
+  主服务不走这段代码。
+  - 依据：2026-12-04 抽 65 笔真实交易（229 个提案），解析结果与链上日志逐条一致；其中两笔作为
+    回归样本（`src/testdata/mempool/propose_v3_proxy_*.json`）。
+  - 提前量：法兰克福 P2P 探针实测，V3 提案在 pending 阶段比 rust-uma 收到事件早约 0.3–2 秒
+    （9 笔，中位 1.4 秒）。
+  - 生效条件：mempool-uma 的 env 要有 `V3_MODE=on`；V3 的 5 个提交地址要先攒够可信样本
+    （`MEMPOOL_TRUST_MIN_N` 条且命中率达标），之前只记分不推。
+- **Go 探针监视 V3 提案代理合约**（`tools/p2p-mempool-probe/main.go`）：`watchTo` 加
+  `0x632da7ec…dd13`，否则这类交易不会进 `probe.ndjson`，也不会推给 mempool-uma。
+
 ## v0.15.0（2026-12-04，1ecc109）
 - **识别 Polymarket V3 市场的 UMA 请求，先以影子模式运行**（`src/uma/events/`、`src/pipeline.rs`、
   `src/config.rs`）：

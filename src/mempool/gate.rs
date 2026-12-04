@@ -302,6 +302,7 @@ mod tests {
             ancillary: b"q: test".to_vec(),
             price: p,
             actor: None,
+            oracle: None,
         }
     }
 
